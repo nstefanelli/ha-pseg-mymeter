@@ -1,0 +1,375 @@
+"""Turn portal reads into Home Assistant long-term statistics.
+
+This is the part of the integration that is expensive to get wrong: a
+misfiled statistic cannot be edited, only wiped, and wiping takes the
+whole series with it. Three invariants are enforced here.
+
+1. **The portal's epochs are local wall time stamped as UTC.** Proven by
+   a DST cross-check against the live portal (2026-08-03): a June point
+   and a December point both land on exactly 00:00 UTC. If they were
+   true instants at local midnight, they would differ by an hour across
+   the DST boundary (04:00 UTC in EDT vs 05:00 UTC in EST). They do not.
+   So a read's tz-aware UTC datetime is stripped back to naive
+   wall-clock fields, re-interpreted in Home Assistant's own time zone,
+   and only then converted to UTC. `dt_util.utc_from_timestamp()` on the
+   raw epoch would misfile every reading by a day.
+2. **Sums are continuous.** The recorder stores a running total, not a
+   per-bucket value, so every import must resume from the sum of the
+   last stored point and skip anything at or before it. Re-importing an
+   overlapping window with the sum restarted at zero would leave a
+   permanent cliff in the Energy dashboard.
+3. **Coarse series are refused, softly.** PSE&G gas returns monthly
+   billing reads whatever interval is requested; a month of CCF in one
+   hourly bucket is exactly the unfixable corruption above. The spacing
+   guard skips the import and reports why, so enabling gas before its
+   daily feed exists is harmless and starts working by itself.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Iterable
+
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.models import (
+    StatisticData,
+    StatisticMeanType,
+    StatisticMetaData,
+)
+from homeassistant.components.recorder.statistics import (
+    async_add_external_statistics,
+    get_last_statistics,
+    valid_statistic_id,
+)
+from homeassistant.const import UnitOfEnergy, UnitOfVolume
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
+
+from .const import (
+    DOMAIN,
+    MAX_STATISTICS_SPACING_HOURS,
+    SERVICE_ELECTRIC,
+    STAT_KIND_CONSUMPTION,
+    STAT_KIND_COST,
+)
+from .pymymeter.helpers import check_import_spacing
+
+_LOGGER = logging.getLogger(__name__)
+
+MAX_STATISTICS_SPACING = timedelta(hours=MAX_STATISTICS_SPACING_HOURS)
+
+# A meter/account number inside a portal series name, e.g.
+# "Meter #000000098765 (Residential Service (RS))" or
+# "000000012345 (PGBRSGH)".
+_METER_NUMBER_RE = re.compile(r"\d{6,}")
+
+# Anything outside the statistic-id alphabet.
+_ILLEGAL_ID_CHARS_RE = re.compile(r"[^a-z0-9]+")
+
+
+def extract_meter_number(series_name: str | None) -> str | None:
+    """Pull the meter/account number out of a portal series name.
+
+    The number goes into the statistic id so that a meter swap starts a
+    new series instead of silently welding a new meter's readings onto
+    the old meter's running total. Returns None when the series carries
+    no number, which the caller must treat as "cannot import safely".
+    """
+    if not series_name:
+        return None
+    match = _METER_NUMBER_RE.search(series_name)
+    return match.group(0) if match else None
+
+
+def _sanitize(part: str) -> str:
+    """Reduce a fragment to the statistic-id alphabet.
+
+    `VALID_STATISTIC_ID` rejects `__` anywhere and a leading or trailing
+    `_` in either half, so runs of illegal characters collapse to a
+    single underscore and the edges are trimmed.
+    """
+    return _ILLEGAL_ID_CHARS_RE.sub("_", part.lower()).strip("_")
+
+
+def build_statistic_id(service: str, meter: str, kind: str) -> str:
+    """Build `pseg_mymeter:<service>_<meter>_<kind>`.
+
+    Raises `HomeAssistantError` rather than handing the recorder an id
+    it will reject -- an invalid id is a bug in the inputs, and failing
+    here names the offending id instead of burying it in a recorder
+    traceback.
+    """
+    object_id = "_".join(
+        piece for piece in (_sanitize(service), _sanitize(meter), _sanitize(kind)) if piece
+    )
+    statistic_id = f"{DOMAIN}:{object_id}"
+    if not valid_statistic_id(statistic_id):
+        raise HomeAssistantError(f"Refusing to use invalid statistic_id {statistic_id}")
+    return statistic_id
+
+
+def portal_time_to_utc(portal_time: datetime) -> datetime:
+    """Reinterpret a portal timestamp as local wall time; return UTC.
+
+    The library hands back tz-aware UTC datetimes that *carry* local wall
+    time (see the module docstring). The wall-clock fields are therefore
+    the real signal: strip the tzinfo, floor to the hour (statistics rows
+    must be hour-aligned), attach Home Assistant's own zone, and convert.
+
+    Two local-time edge cases are handled rather than left to blow up or
+    silently skew:
+
+    - **Nonexistent** local times (the spring-forward gap). `ZoneInfo`
+      resolves these using the pre-transition offset, which lands on a
+      different wall clock than the one asked for. The normalized instant
+      is used and the substitution is logged.
+    - **Ambiguous** local times (the fall-back repeat). The portal sends
+      the same encoding for both occurrences, so they are
+      indistinguishable; `fold=0` (the first, still-DST occurrence) is
+      chosen deterministically.
+    """
+    wall = portal_time.replace(tzinfo=None, minute=0, second=0, microsecond=0)
+    zone = dt_util.DEFAULT_TIME_ZONE
+    local = wall.replace(tzinfo=zone)
+
+    if local.replace(fold=1).utcoffset() != local.utcoffset():
+        _LOGGER.debug(
+            "Portal timestamp %s is an ambiguous local time (DST fall-back); "
+            "using the first occurrence",
+            wall,
+        )
+
+    as_utc = dt_util.as_utc(local)
+    if as_utc.astimezone(zone).replace(tzinfo=None) != wall:
+        _LOGGER.warning(
+            "Portal timestamp %s does not exist in %s (DST spring-forward gap); "
+            "filing it at %s instead",
+            wall,
+            zone,
+            as_utc,
+        )
+
+    if as_utc.minute or as_utc.second or as_utc.microsecond:
+        # Only reachable in a zone with a sub-hour UTC offset. The
+        # recorder requires hour-aligned rows, so floor rather than
+        # raise -- losing the offset minutes beats losing the import.
+        _LOGGER.warning(
+            "Local zone %s has a sub-hour offset; flooring %s to the hour",
+            zone,
+            as_utc,
+        )
+        as_utc = as_utc.replace(minute=0, second=0, microsecond=0)
+    return as_utc
+
+
+def to_hourly_points(reads: Iterable[Any], value_attr: str) -> list[tuple[datetime, float]]:
+    """Convert reads to sorted, de-duplicated (utc_start, value) points.
+
+    De-duplication keeps the last value for a given hour. That only
+    happens when two portal points collapse onto one local hour (the DST
+    fall-back repeat), and emitting both would make the recorder's
+    upsert order decide the sum.
+    """
+    collapsed: dict[datetime, float] = {}
+    for read in reads:
+        start = portal_time_to_utc(read.start_time)
+        collapsed[start] = float(getattr(read, value_attr))
+    return sorted(collapsed.items())
+
+
+@dataclass
+class SeriesImport:
+    """What one statistic id got out of one poll."""
+
+    statistic_id: str
+    imported: int = 0
+    skipped: int = 0
+    # Newest point the portal *returned*, imported or not. Deliberately
+    # not "newest point imported": in the steady state every returned
+    # point is already stored, and a freshness signal that goes blank
+    # exactly when the pipeline is healthy is worse than useless -- the
+    # staleness alarm hangs off this.
+    latest: datetime | None = None
+
+
+@dataclass
+class ImportOutcome:
+    """The result of importing one service, for the diagnostic sensors."""
+
+    ok: bool
+    reason: str | None = None
+    series: list[SeriesImport] = field(default_factory=list)
+
+    @property
+    def imported(self) -> int:
+        """Total rows handed to the recorder."""
+        return sum(entry.imported for entry in self.series)
+
+    @property
+    def latest(self) -> datetime | None:
+        """Newest data point seen across this service's statistics."""
+        candidates = [entry.latest for entry in self.series if entry.latest]
+        return max(candidates) if candidates else None
+
+    @property
+    def statistic_ids(self) -> list[str]:
+        """Statistic ids touched, for diagnostics."""
+        return [entry.statistic_id for entry in self.series]
+
+
+def _metadata(statistic_id: str, name: str, service: str, kind: str) -> StatisticMetaData:
+    """Build the current-shape metadata for one statistic.
+
+    `has_mean` is deliberately absent: it is deprecated and scheduled for
+    removal, and `mean_type` supersedes it. Cost takes the opower shape
+    (no unit, no unit class) because dollars are not a convertible unit.
+    """
+    if kind == STAT_KIND_COST:
+        unit_class: str | None = None
+        unit: str | None = None
+    elif service == SERVICE_ELECTRIC:
+        unit_class = EnergyConverter.UNIT_CLASS
+        unit = UnitOfEnergy.KILO_WATT_HOUR
+    else:
+        unit_class = VolumeConverter.UNIT_CLASS
+        unit = UnitOfVolume.CENTUM_CUBIC_FEET
+    return StatisticMetaData(
+        mean_type=StatisticMeanType.NONE,
+        has_sum=True,
+        name=name,
+        source=DOMAIN,
+        statistic_id=statistic_id,
+        unit_class=unit_class,
+        unit_of_measurement=unit,
+    )
+
+
+async def _async_import_series(
+    hass: HomeAssistant,
+    statistic_id: str,
+    metadata: StatisticMetaData,
+    points: list[tuple[datetime, float]],
+) -> SeriesImport:
+    """Import one series, resuming the running sum from what is stored."""
+    result = SeriesImport(statistic_id=statistic_id)
+    if not points:
+        return result
+    result.latest = points[-1][0]
+
+    # Recorder DB reads must go through the recorder's own executor, not
+    # hass.async_add_executor_job -- the recorder owns the session and a
+    # read from a foreign thread races its writes.
+    last_stat = await get_instance(hass).async_add_executor_job(
+        get_last_statistics, hass, 1, statistic_id, True, {"sum"}
+    )
+
+    total = 0.0
+    last_start_ts: float | None = None
+    if rows := last_stat.get(statistic_id):
+        total = float(rows[0].get("sum") or 0.0)
+        last_start_ts = rows[0]["start"]
+
+    statistics: list[StatisticData] = []
+    for start, value in points:
+        if last_start_ts is not None and start.timestamp() <= last_start_ts:
+            result.skipped += 1
+            continue
+        total += value
+        statistics.append(StatisticData(start=start, state=value, sum=total))
+
+    if not statistics:
+        _LOGGER.debug(
+            "%s: all %s returned point(s) are already imported", statistic_id, result.skipped
+        )
+        return result
+
+    async_add_external_statistics(hass, metadata, statistics)
+    result.imported = len(statistics)
+    _LOGGER.debug(
+        "%s: imported %s point(s) (%s already present), newest %s",
+        statistic_id,
+        result.imported,
+        result.skipped,
+        result.latest,
+    )
+    return result
+
+
+async def async_import_service(
+    hass: HomeAssistant,
+    *,
+    service: str,
+    meter: str | None,
+    usage_reads: list[Any],
+    cost_reads: list[Any] | None,
+) -> ImportOutcome:
+    """Import one service's usage (and optionally cost) statistics.
+
+    Every refusal path is soft: it returns `ok=False` with a
+    human-readable reason for the diagnostic sensor instead of raising,
+    because none of them are failures of the integration -- they are
+    states the portal is legitimately in (no data yet in the lag window,
+    monthly-only gas, a service the account does not have).
+    """
+    if not usage_reads:
+        return ImportOutcome(ok=False, reason="the portal returned no reads")
+
+    if not meter:
+        return ImportOutcome(
+            ok=False,
+            reason=(
+                "the portal series carries no meter number, so a stable "
+                "statistic id cannot be built"
+            ),
+        )
+
+    spacing = check_import_spacing(usage_reads, MAX_STATISTICS_SPACING)
+    if not spacing.ok:
+        _LOGGER.info("Skipping %s statistics import: %s", service, spacing.reason)
+        return ImportOutcome(ok=False, reason=spacing.reason)
+
+    series: list[SeriesImport] = []
+
+    consumption_id = build_statistic_id(service, meter, STAT_KIND_CONSUMPTION)
+    series.append(
+        await _async_import_series(
+            hass,
+            consumption_id,
+            _metadata(
+                consumption_id,
+                f"PSE&G {service} {meter} consumption",
+                service,
+                STAT_KIND_CONSUMPTION,
+            ),
+            to_hourly_points(usage_reads, "consumption"),
+        )
+    )
+
+    if cost_reads:
+        cost_spacing = check_import_spacing(cost_reads, MAX_STATISTICS_SPACING)
+        if cost_spacing.ok:
+            cost_id = build_statistic_id(service, meter, STAT_KIND_COST)
+            series.append(
+                await _async_import_series(
+                    hass,
+                    cost_id,
+                    _metadata(
+                        cost_id,
+                        f"PSE&G {service} {meter} cost",
+                        service,
+                        STAT_KIND_COST,
+                    ),
+                    to_hourly_points(cost_reads, "provided_cost"),
+                )
+            )
+        else:
+            _LOGGER.info(
+                "Skipping %s cost statistics import: %s", service, cost_spacing.reason
+            )
+
+    return ImportOutcome(ok=True, series=series)
