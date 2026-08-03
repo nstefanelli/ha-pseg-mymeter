@@ -57,5 +57,57 @@ class MfaRequired(OktaAuthError):
         super().__init__(status="MFA_REQUIRED", message=message)
 
 
+class MfaInvalidPasscode(OktaAuthError):
+    """The passcode was rejected, but the challenge is still usable.
+
+    **Retryable in place.** The in-flight MfaChallenge is deliberately
+    NOT cleared, so the caller can prompt for the code again and call
+    `async_complete_mfa()` with the same challenge. Re-running authn
+    instead would send a *new* SMS and invalidate the code the user is
+    holding, which is exactly the bug this exception exists to prevent.
+
+    `challenge` is the challenge to retry with.
+    """
+
+    def __init__(self, challenge=None, message: str | None = None) -> None:
+        self.challenge = challenge
+        super().__init__(
+            status="MFA_CHALLENGE",
+            message=message or "Invalid verification code; try again",
+        )
+
+
+class MfaChallengeExpired(OktaAuthError):
+    """The stateToken is expired or invalid; the challenge is dead.
+
+    **Not retryable in place.** The caller must restart authentication
+    from `async_start_mfa()`/`async_login()`, which triggers a fresh
+    factor challenge (i.e. a new SMS is sent).
+    """
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(
+            status="EXPIRED",
+            message=(
+                message
+                or "MFA session expired; restart the login (a new code will be sent)"
+            ),
+        )
+
+
+class AccountLockedOut(OktaAuthError):
+    """Okta returned LOCKED_OUT; retrying will not help.
+
+    The account must be unlocked out-of-band (pseg.com) before any
+    further login attempt.
+    """
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(
+            status="LOCKED_OUT",
+            message=message or "The account is locked out at the identity provider",
+        )
+
+
 class SamlError(Exception):
     """Error to indicate the SAML SSO handshake failed."""

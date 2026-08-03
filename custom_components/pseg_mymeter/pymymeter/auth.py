@@ -18,10 +18,19 @@ from urllib.parse import urljoin
 
 import aiohttp
 
-from .exceptions import InvalidAuth, MfaRequired, SamlError, TokenErrorException
+from .exceptions import (
+    AccountLockedOut,
+    InvalidAuth,
+    MfaChallengeExpired,
+    MfaInvalidPasscode,
+    MfaRequired,
+    SamlError,
+    TokenErrorException,
+)
 from .parsers import (
     check_authn_response,
     check_mfa_challenge_response,
+    check_mfa_verify_response,
     parse_saml_form,
     parse_verification_token,
     select_mfa_factor,
@@ -111,6 +120,11 @@ class OktaSamlAuth:
     - Exception-driven: `await auth.async_login(...)` raises MfaRequired
       (challenge already sent) — catch it, collect the code, and call
       `async_complete_mfa(...)`. No-MFA orgs log straight in.
+
+    A rejected passcode raises MfaInvalidPasscode and leaves the
+    challenge in flight, so `async_complete_mfa()` can simply be called
+    again with a corrected code. Restarting the login instead would send
+    a fresh SMS and invalidate the code the user already has in hand.
     """
 
     def __init__(
@@ -198,6 +212,19 @@ class OktaSamlAuth:
         `challenge` defaults to the one from async_start_mfa()/the
         MfaRequired exception. When async_start_mfa returned None (no MFA
         needed), call with pass_code=None to use the cached sessionToken.
+
+        Failure modes are distinguished so the caller knows whether to
+        re-prompt or restart, and the in-flight challenge is only cleared
+        once it is known to be spent:
+
+        - `MfaInvalidPasscode`: wrong code. The challenge is LEFT INTACT
+          -- call this method again with a corrected code. Do not restart
+          authn: that sends a new SMS and invalidates the code the user
+          is holding.
+        - `MfaChallengeExpired`: the stateToken is dead. Restart from
+          async_start_mfa(); a new code will be sent.
+        - `AccountLockedOut`: stop; the account needs unlocking at the
+          identity provider.
         """
         challenge = challenge or self._challenge
         if challenge is None:
@@ -206,6 +233,7 @@ class OktaSamlAuth:
                     "No MFA challenge in flight; call async_start_mfa first"
                 )
             session_token = self._session_token
+            self._session_token = None
         else:
             async with session.post(
                 challenge.verify_url,
@@ -215,9 +243,24 @@ class OktaSamlAuth:
                 },
             ) as response:
                 payload = await response.json(content_type=None)
-            session_token = check_authn_response(payload)
-        self._challenge = None
-        self._session_token = None
+            # Okta sometimes hands back a rotated stateToken alongside a
+            # rejection; keep the challenge usable for the retry.
+            if rotated := payload.get("stateToken"):
+                challenge.state_token = rotated
+            try:
+                session_token = check_mfa_verify_response(payload)
+            except MfaInvalidPasscode as err:
+                # Retryable: keep self._challenge so a bare
+                # async_complete_mfa(code) retry still finds it.
+                err.challenge = challenge
+                raise
+            except (MfaChallengeExpired, AccountLockedOut):
+                # Spent/dead challenge; a retry would be pointless.
+                self._challenge = None
+                raise
+            # Verified: only now is the challenge consumed.
+            self._challenge = None
+            self._session_token = None
         await self._async_saml_login(session, host, session_token)
 
     async def async_login(

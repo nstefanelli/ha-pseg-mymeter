@@ -87,7 +87,32 @@ reading by a day, and undoing it means wiping the whole statistic.
 `tests/test_timestamps.py` pins both halves: awareness *and* that the
 wall-clock fields are not shifted.
 
-### 3. Blocking-I/O warnings documented (`pymymeter.py`)
+### 3. MFA challenge state survives a wrong passcode (`auth.py`, `parsers.py`, `exceptions.py`)
+
+Upstream cleared `self._challenge` **before** knowing whether verify
+succeeded, so a wrong-code retry had nothing to retry against. The
+caller's only recourse was to re-run authn — which sends a **new SMS**
+and invalidates the code the user is still holding.
+
+`async_complete_mfa()` now clears the challenge only once it is known to
+be spent, and the failure modes are distinct:
+
+| Exception | Meaning | Challenge | Caller action |
+|---|---|---|---|
+| `MfaInvalidPasscode` | wrong code (`E0000068`, or a repeat `MFA_CHALLENGE`) | **kept** | re-prompt, call `async_complete_mfa()` again — no new SMS |
+| `MfaChallengeExpired` | dead/invalid `stateToken` (`E0000011`) | cleared | restart `async_start_mfa()`; a new code is sent |
+| `AccountLockedOut` | `LOCKED_OUT` status or `E0000069` | cleared | stop; unlock at the IdP |
+
+All three subclass `OktaAuthError` → `InvalidAuth`, so existing broad
+handlers keep working. `check_mfa_verify_response()` in `parsers.py`
+does the classification; `check_authn_response()` also raises
+`AccountLockedOut` for a `LOCKED_OUT` authn result.
+
+Okta occasionally rotates the `stateToken` alongside a rejection, so the
+in-flight challenge adopts any `stateToken` present in the response
+before the retry.
+
+### 4. Blocking-I/O warnings documented (`pymymeter.py`)
 
 `cookie_file` / `save_cookies()` and `print_data()` do synchronous file
 I/O. They are unchanged but now carry explicit "do not call from an

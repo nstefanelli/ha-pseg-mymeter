@@ -269,7 +269,7 @@ def check_authn_response(payload: dict[str, Any]) -> str:
     LOCKED_OUT, PASSWORD_EXPIRED, ...), carrying the status and any
     enrolled factor info.
     """
-    from .exceptions import InvalidAuth, OktaAuthError
+    from .exceptions import AccountLockedOut, InvalidAuth, OktaAuthError
 
     status = payload.get("status")
     if status == "SUCCESS":
@@ -279,6 +279,9 @@ def check_authn_response(payload: dict[str, Any]) -> str:
                 status=status, message="Okta returned SUCCESS without a sessionToken"
             )
         return token
+
+    if status == "LOCKED_OUT":
+        raise AccountLockedOut()
 
     if status is None:
         # Error body, e.g. {"errorCode": "E0000004", "errorSummary": "..."}
@@ -348,3 +351,64 @@ def check_mfa_challenge_response(payload: dict[str, Any]) -> str:
         raise InvalidAuth(f"{payload.get('errorCode', 'unknown')}: {summary}")
     raise OktaAuthError(status=status)
 
+
+# Okta classic error codes observed on factor verification. The
+# distinction matters: a wrong passcode must be retryable against the
+# SAME challenge, while a dead stateToken forces a full restart (and
+# therefore a new SMS).
+OKTA_ERROR_INVALID_PASSCODE = "E0000068"  # "Invalid Passcode/Answer"
+OKTA_ERROR_LOCKED_OUT = "E0000069"  # user locked out
+OKTA_ERROR_INVALID_TOKEN = "E0000011"  # "Invalid token provided" (stateToken)
+
+
+def check_mfa_verify_response(payload: dict[str, Any]) -> str:
+    """Validate an Okta passcode-verification response; return sessionToken.
+
+    Classifies the three failure modes the caller must treat differently:
+
+    - wrong passcode -> `MfaInvalidPasscode` (retryable; the in-flight
+      challenge stays valid, so the user can re-enter the code without a
+      new SMS being sent),
+    - expired/invalid stateToken -> `MfaChallengeExpired` (the caller
+      must restart authn, which sends a new SMS),
+    - locked out -> `AccountLockedOut` (retrying cannot help).
+
+    Anything else surfaces as OktaAuthError/InvalidAuth as before.
+    """
+    from .exceptions import (
+        AccountLockedOut,
+        InvalidAuth,
+        MfaChallengeExpired,
+        MfaInvalidPasscode,
+        OktaAuthError,
+    )
+
+    status = payload.get("status")
+    if status == "SUCCESS":
+        token = payload.get("sessionToken")
+        if not token:
+            raise OktaAuthError(
+                status=status, message="Okta returned SUCCESS without a sessionToken"
+            )
+        return token
+
+    if status == "LOCKED_OUT":
+        raise AccountLockedOut()
+
+    if status is not None:
+        if status == "MFA_CHALLENGE":
+            # Okta is still waiting on a code: the passcode was not
+            # accepted but the challenge lives on.
+            raise MfaInvalidPasscode()
+        raise OktaAuthError(status=status)
+
+    error_code = payload.get("errorCode")
+    summary = payload.get("errorSummary", "Okta passcode verification failed")
+    detail = f"{error_code or 'unknown'}: {summary}"
+    if error_code == OKTA_ERROR_INVALID_PASSCODE:
+        raise MfaInvalidPasscode(message=detail)
+    if error_code == OKTA_ERROR_LOCKED_OUT:
+        raise AccountLockedOut(detail)
+    if error_code == OKTA_ERROR_INVALID_TOKEN:
+        raise MfaChallengeExpired(detail)
+    raise InvalidAuth(detail)

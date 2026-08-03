@@ -12,8 +12,19 @@ from pathlib import Path
 import pytest
 
 from pymymeter.auth import MfaChallenge, OktaSamlAuth
-from pymymeter.exceptions import InvalidAuth, MfaRequired, OktaAuthError
-from pymymeter.parsers import check_mfa_challenge_response, select_mfa_factor
+from pymymeter.exceptions import (
+    AccountLockedOut,
+    InvalidAuth,
+    MfaChallengeExpired,
+    MfaInvalidPasscode,
+    MfaRequired,
+    OktaAuthError,
+)
+from pymymeter.parsers import (
+    check_mfa_challenge_response,
+    check_mfa_verify_response,
+    select_mfa_factor,
+)
 
 from .fakes import FakeResponse, FakeSession
 
@@ -263,3 +274,216 @@ class TestMfaParsers:
             check_mfa_challenge_response(
                 {"errorCode": "E0000011", "errorSummary": "Invalid token provided"}
             )
+
+
+class TestMfaFailureModes:
+    """Review finding S4: challenge state must survive a wrong passcode.
+
+    Upstream cleared `self._challenge` *before* knowing whether verify
+    succeeded, so a wrong-code retry had nothing to retry against and the
+    caller had to re-run authn -- which sends a NEW SMS and invalidates
+    the code the user is still holding. The three failure modes must now
+    be distinguishable and only the terminal ones consume the challenge.
+    """
+
+    ERROR_INVALID_PASSCODE = {
+        "errorCode": "E0000068",
+        "errorSummary": "Invalid Passcode/Answer",
+    }
+    ERROR_INVALID_TOKEN = {
+        "errorCode": "E0000011",
+        "errorSummary": "Invalid token provided",
+    }
+
+    def _session(self, verify_dispatch):
+        session = FakeSession()
+        session.route(
+            "POST",
+            "/api/v1/authn",
+            FakeResponse(json_data=load_json("authn_mfa_required.json")),
+        )
+        session.route(
+            "POST", "/factors/sms0000000000000fake/verify", verify_dispatch
+        )
+        route_saml_endpoints(session)
+        return session, make_auth()
+
+    @staticmethod
+    def _challenge_calls(session) -> list:
+        """Factor-verify calls that carry no passcode == 'send me a code'."""
+        return [
+            call
+            for call in session.requests_to("/verify")
+            if "passCode" not in call[2].get("json", {})
+        ]
+
+    def test_wrong_passcode_is_retryable_and_keeps_the_challenge(self):
+        attempts: list[str] = []
+
+        def verify(url, **kwargs):
+            body = kwargs.get("json", {})
+            if "passCode" not in body:
+                return FakeResponse(json_data=load_json("mfa_challenge.json"))
+            attempts.append(body["passCode"])
+            if body["passCode"] == "123456":
+                return FakeResponse(json_data=load_json("mfa_verify_success.json"))
+            return FakeResponse(json_data=self.ERROR_INVALID_PASSCODE, status=403)
+
+        session, auth = self._session(verify)
+        challenge = run(auth.async_start_mfa(session, "user@example.com", "pw"))
+
+        with pytest.raises(MfaInvalidPasscode) as excinfo:
+            run(auth.async_complete_mfa(session, HOST, "999999"))
+        # The exception hands the caller the still-live challenge back.
+        assert excinfo.value.challenge is challenge
+        assert isinstance(excinfo.value, InvalidAuth)
+
+        # Retry with the correct code, WITHOUT passing the challenge:
+        # the in-flight one must still be there.
+        run(auth.async_complete_mfa(session, HOST, "123456"))
+
+        assert attempts == ["999999", "123456"]
+        assert session.requests_to("/AssertionConsumerService")
+        # Crucially: only one challenge was ever triggered, so the user's
+        # original SMS code stayed valid -- no second code was sent.
+        assert len(self._challenge_calls(session)) == 1
+        # ...and authn was not re-run either (the factor verify URLs sit
+        # under /api/v1/authn/factors/..., so match the endpoint exactly).
+        authn_calls = [
+            call
+            for call in session.calls
+            if call[1].endswith("/api/v1/authn")
+        ]
+        assert len(authn_calls) == 1
+
+    def test_successful_verify_consumes_the_challenge(self):
+        def verify(url, **kwargs):
+            if "passCode" not in kwargs.get("json", {}):
+                return FakeResponse(json_data=load_json("mfa_challenge.json"))
+            return FakeResponse(json_data=load_json("mfa_verify_success.json"))
+
+        session, auth = self._session(verify)
+        run(auth.async_start_mfa(session, "user@example.com", "pw"))
+        run(auth.async_complete_mfa(session, HOST, "123456"))
+        # Challenge spent: a further bare completion has nothing to use.
+        with pytest.raises(InvalidAuth):
+            run(auth.async_complete_mfa(session, HOST, "123456"))
+
+    def test_expired_state_token_requires_restarting_authn(self):
+        def verify(url, **kwargs):
+            if "passCode" not in kwargs.get("json", {}):
+                return FakeResponse(json_data=load_json("mfa_challenge.json"))
+            return FakeResponse(json_data=self.ERROR_INVALID_TOKEN, status=403)
+
+        session, auth = self._session(verify)
+        run(auth.async_start_mfa(session, "user@example.com", "pw"))
+
+        with pytest.raises(MfaChallengeExpired) as excinfo:
+            run(auth.async_complete_mfa(session, HOST, "123456"))
+        assert excinfo.value.status == "EXPIRED"
+        assert not isinstance(excinfo.value, MfaInvalidPasscode)
+        # The dead challenge was dropped, so a bare retry cannot silently
+        # reuse it -- the caller is forced back through async_start_mfa.
+        with pytest.raises(InvalidAuth) as retry:
+            run(auth.async_complete_mfa(session, HOST, "123456"))
+        assert not isinstance(retry.value, MfaChallengeExpired)
+
+    def test_locked_out_raises_its_own_exception(self):
+        def verify(url, **kwargs):
+            if "passCode" not in kwargs.get("json", {}):
+                return FakeResponse(json_data=load_json("mfa_challenge.json"))
+            return FakeResponse(json_data={"status": "LOCKED_OUT"}, status=403)
+
+        session, auth = self._session(verify)
+        run(auth.async_start_mfa(session, "user@example.com", "pw"))
+
+        with pytest.raises(AccountLockedOut) as excinfo:
+            run(auth.async_complete_mfa(session, HOST, "123456"))
+        assert excinfo.value.status == "LOCKED_OUT"
+        assert not isinstance(excinfo.value, MfaInvalidPasscode)
+        assert not isinstance(excinfo.value, MfaChallengeExpired)
+
+    def test_locked_out_at_authn_raises_account_locked_out(self):
+        session = FakeSession()
+        session.route(
+            "POST", "/api/v1/authn", FakeResponse(json_data={"status": "LOCKED_OUT"})
+        )
+        auth = make_auth()
+        with pytest.raises(AccountLockedOut):
+            run(auth.async_start_mfa(session, "user@example.com", "pw"))
+
+    def test_rotated_state_token_is_adopted_for_the_retry(self):
+        """Okta may rotate the stateToken alongside a rejection."""
+        seen_tokens: list[str] = []
+
+        def verify(url, **kwargs):
+            body = kwargs.get("json", {})
+            if "passCode" not in body:
+                return FakeResponse(json_data=load_json("mfa_challenge.json"))
+            seen_tokens.append(body["stateToken"])
+            if len(seen_tokens) == 1:
+                return FakeResponse(
+                    json_data={**self.ERROR_INVALID_PASSCODE, "stateToken": "00Rotated"},
+                    status=403,
+                )
+            return FakeResponse(json_data=load_json("mfa_verify_success.json"))
+
+        session, auth = self._session(verify)
+        run(auth.async_start_mfa(session, "user@example.com", "pw"))
+        with pytest.raises(MfaInvalidPasscode):
+            run(auth.async_complete_mfa(session, HOST, "999999"))
+        run(auth.async_complete_mfa(session, HOST, "123456"))
+        assert seen_tokens == ["00FakeStateTokenFromChallenge", "00Rotated"]
+
+
+class TestCheckMfaVerifyResponse:
+    """Pure-function classification of passcode-verify responses."""
+
+    def test_success(self):
+        assert (
+            check_mfa_verify_response(load_json("mfa_verify_success.json"))
+            == "20111FakeSessionToken"
+        )
+
+    def test_success_without_session_token(self):
+        with pytest.raises(OktaAuthError):
+            check_mfa_verify_response({"status": "SUCCESS"})
+
+    def test_invalid_passcode(self):
+        with pytest.raises(MfaInvalidPasscode) as excinfo:
+            check_mfa_verify_response(
+                {"errorCode": "E0000068", "errorSummary": "Invalid Passcode/Answer"}
+            )
+        assert "E0000068" in str(excinfo.value)
+
+    def test_invalid_state_token(self):
+        with pytest.raises(MfaChallengeExpired):
+            check_mfa_verify_response(
+                {"errorCode": "E0000011", "errorSummary": "Invalid token provided"}
+            )
+
+    def test_locked_out_error_code(self):
+        with pytest.raises(AccountLockedOut):
+            check_mfa_verify_response(
+                {"errorCode": "E0000069", "errorSummary": "User Locked out"}
+            )
+
+    def test_locked_out_status(self):
+        with pytest.raises(AccountLockedOut):
+            check_mfa_verify_response({"status": "LOCKED_OUT"})
+
+    def test_still_challenging_is_retryable(self):
+        with pytest.raises(MfaInvalidPasscode):
+            check_mfa_verify_response({"status": "MFA_CHALLENGE"})
+
+    def test_other_status(self):
+        with pytest.raises(OktaAuthError) as excinfo:
+            check_mfa_verify_response({"status": "PASSWORD_EXPIRED"})
+        assert excinfo.value.status == "PASSWORD_EXPIRED"
+
+    def test_unknown_error_body(self):
+        with pytest.raises(InvalidAuth) as excinfo:
+            check_mfa_verify_response(
+                {"errorCode": "E0000999", "errorSummary": "Something else"}
+            )
+        assert not isinstance(excinfo.value, OktaAuthError)
