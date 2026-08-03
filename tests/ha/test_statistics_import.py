@@ -54,6 +54,24 @@ def usage(day: int, value: float, month: int = 6, year: int = 2025) -> UsageRead
     )
 
 
+def hourly(hour: int, value: float, day: int = 1, month: int = 6) -> UsageRead:
+    """An hourly usage read at a local wall-clock hour."""
+    return UsageRead(
+        start_time=portal_dt(2025, month, day, hour),
+        end_time=portal_dt(2025, month, day, hour) + timedelta(hours=1),
+        consumption=value,
+        unit_of_measurement="kWh",
+    )
+
+
+async def stored_starts(hass: HomeAssistant, statistic_id: str) -> list[datetime]:
+    """Return the UTC start of every stored point, oldest first."""
+    return [
+        dt_util.utc_from_timestamp(start)
+        for start, _ in await stored_sums(hass, statistic_id)
+    ]
+
+
 async def stored_sums(hass: HomeAssistant, statistic_id: str) -> list[tuple[float, float]]:
     """Return [(start_ts, sum)] for a statistic, oldest first.
 
@@ -274,8 +292,270 @@ class TestImport:
         ]
 
 
+class TestHourlyImport:
+    """Hourly reads are the native shape of an external statistic."""
+
+    async def test_hour_aligned_buckets_with_monotonic_sums(
+        self, hass: HomeAssistant
+    ) -> None:
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(hour, 1.0 + hour) for hour in range(6)],
+            cost_reads=None,
+        )
+        assert outcome.ok
+        assert outcome.imported == 6
+
+        rows = await stored_sums(hass, ELECTRIC_ID)
+        # Local midnight through 05:00 in EDT is 04:00-09:00 UTC, one
+        # bucket per hour with nothing collapsed or dropped.
+        assert await stored_starts(hass, ELECTRIC_ID) == [
+            datetime(2025, 6, 1, 4 + hour, tzinfo=timezone.utc) for hour in range(6)
+        ]
+        sums = [row[1] for row in rows]
+        assert sums == [1.0, 3.0, 6.0, 10.0, 15.0, 21.0]
+        assert sums == sorted(sums)
+
+    async def test_hourly_reads_pass_the_spacing_guard(
+        self, hass: HomeAssistant
+    ) -> None:
+        """1 h is well inside the 26 h limit; nothing changes for it."""
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(0, 1.0), hourly(1, 2.0)],
+            cost_reads=None,
+        )
+        assert outcome.ok
+
+
+class TestRebuild:
+    """Changing resolution must replace the series, not layer onto it."""
+
+    async def test_daily_points_are_gone_and_hourly_ones_replace_them(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The failure this exists to prevent, stated as an assertion.
+
+        Without the clear, sum continuity would skip every hourly point
+        at or before the last daily one -- the switch would appear to do
+        nothing, and then weld fine points onto coarse ones.
+        """
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0), usage(3, 5.0)],
+            cost_reads=None,
+        )
+        assert await stored_starts(hass, ELECTRIC_ID) == [
+            datetime(2025, 6, day, 4, tzinfo=timezone.utc) for day in (1, 2, 3)
+        ]
+
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(hour, 0.5) for hour in range(6)],
+            cost_reads=None,
+            rebuild=True,
+        )
+        assert outcome.ok
+        assert outcome.rebuilt == [ELECTRIC_ID]
+        assert outcome.imported == 6
+
+        starts = await stored_starts(hass, ELECTRIC_ID)
+        # The 2 June and 3 June daily points are gone entirely, and the
+        # 1 June bucket now holds an hour rather than a day.
+        assert starts == [
+            datetime(2025, 6, 1, 4 + hour, tzinfo=timezone.utc) for hour in range(6)
+        ]
+        sums = [row[1] for row in await stored_sums(hass, ELECTRIC_ID)]
+        # Restarted from zero, because there is nothing left to resume.
+        assert sums == [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+
+    async def test_rebuild_on_an_empty_statistic_is_just_a_first_import(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A fresh install must not be told its statistics were rebuilt."""
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(0, 1.0), hourly(1, 2.0)],
+            cost_reads=None,
+            rebuild=True,
+        )
+        assert outcome.ok
+        assert outcome.rebuilt == []
+        assert outcome.imported == 2
+
+    async def test_rebuild_is_idempotent(self, hass: HomeAssistant) -> None:
+        """Safe to repeat: the portal can always be re-asked."""
+        reads = [hourly(hour, 2.0) for hour in range(4)]
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0)],
+            cost_reads=None,
+        )
+        first = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=reads,
+            cost_reads=None,
+            rebuild=True,
+        )
+        after_first = await stored_sums(hass, ELECTRIC_ID)
+
+        second = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=reads,
+            cost_reads=None,
+            rebuild=True,
+        )
+        assert first.imported == second.imported == 4
+        assert await stored_sums(hass, ELECTRIC_ID) == after_first
+
+    async def test_cost_is_rebuilt_alongside_usage(
+        self, hass: HomeAssistant
+    ) -> None:
+        daily_cost = [
+            CostRead(
+                start_time=portal_dt(2025, 6, day),
+                end_time=portal_dt(2025, 6, day + 1),
+                provided_cost=3.0,
+            )
+            for day in (1, 2)
+        ]
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0)],
+            cost_reads=daily_cost,
+        )
+
+        hourly_cost = [
+            CostRead(
+                start_time=portal_dt(2025, 6, 1, hour),
+                end_time=portal_dt(2025, 6, 1, hour + 1),
+                provided_cost=0.25,
+            )
+            for hour in range(4)
+        ]
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(hour, 1.0) for hour in range(4)],
+            cost_reads=hourly_cost,
+            rebuild=True,
+        )
+        assert set(outcome.rebuilt) == {ELECTRIC_ID, ELECTRIC_COST_ID}
+        assert [row[1] for row in await stored_sums(hass, ELECTRIC_COST_ID)] == [
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+        ]
+
+    async def test_a_series_not_being_rewritten_is_never_cleared(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Clear and re-import are paired, or neither happens.
+
+        Deleting a cost series that this poll is not going to rewrite --
+        because cost import is off, or because the cost series failed the
+        spacing guard -- would destroy data with nothing to replace it.
+        """
+        daily_cost = [
+            CostRead(
+                start_time=portal_dt(2025, 6, day),
+                end_time=portal_dt(2025, 6, day + 1),
+                provided_cost=3.0,
+            )
+            for day in (1, 2)
+        ]
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0)],
+            cost_reads=daily_cost,
+        )
+        before = await stored_sums(hass, ELECTRIC_COST_ID)
+        assert before
+
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(hour, 1.0) for hour in range(4)],
+            cost_reads=None,
+            rebuild=True,
+        )
+        assert outcome.rebuilt == [ELECTRIC_ID]
+        assert await stored_sums(hass, ELECTRIC_COST_ID) == before
+
+
 class TestFailSoft:
     """None of these are integration faults, so none of them may raise."""
+
+    async def test_monthly_gas_is_still_refused_during_a_rebuild(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Asking for hourly does not make PSE&G gas hourly.
+
+        The guard measures what came back, so a rebuild triggered by
+        switching to hourly must still skip monthly billing reads -- and
+        must not clear the statistic on its way out, because it has
+        nothing to put back.
+        """
+        daily = [
+            UsageRead(
+                start_time=portal_dt(2025, 6, day),
+                end_time=portal_dt(2025, 6, day + 1),
+                consumption=1.5,
+                unit_of_measurement="CCF",
+            )
+            for day in (1, 2, 3)
+        ]
+        gas_id = f"pseg_mymeter:gas_{METER}_consumption"
+        await async_import_service(
+            hass, service=SERVICE_GAS, meter=METER, usage_reads=daily, cost_reads=None
+        )
+        before = await stored_sums(hass, gas_id)
+        assert before
+
+        monthly = [
+            UsageRead(
+                start_time=portal_dt(2025, month, 1),
+                end_time=portal_dt(2025, month + 1, 1),
+                consumption=24.0,
+                unit_of_measurement="CCF",
+            )
+            for month in (3, 4, 5)
+        ]
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_GAS,
+            meter=METER,
+            usage_reads=monthly,
+            cost_reads=None,
+            rebuild=True,
+        )
+        assert outcome.ok is False
+        assert "monthly billing reads" in outcome.reason
+        assert outcome.rebuilt == []
+        assert await stored_sums(hass, gas_id) == before
 
     async def test_monthly_gas_is_skipped_with_a_stated_reason(
         self, hass: HomeAssistant

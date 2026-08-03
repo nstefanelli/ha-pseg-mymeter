@@ -22,7 +22,19 @@ whole series with it. Three invariants are enforced here.
    billing reads whatever interval is requested; a month of CCF in one
    hourly bucket is exactly the unfixable corruption above. The spacing
    guard skips the import and reports why, so enabling gas before its
-   daily feed exists is harmless and starts working by itself.
+   daily feed exists is harmless and starts working by itself. Asking the
+   portal for hourly data does not change this: the guard measures the
+   spacing it actually got, never the spacing it asked for.
+
+Invariant 2 is also what makes a **resolution change** need special
+handling rather than none. Switching from daily to hourly reads leaves
+the stored series untouched -- every returned point at or before the last
+stored timestamp is skipped, so the switch would silently do nothing at
+all until the next new day, and then weld fine points onto a year of
+coarse ones inside one statistic. `rebuild=True` is the answer: clear the
+statistic ids this integration owns for the service, then re-import the
+whole lookback window from a zeroed sum. The source data is always
+re-fetchable from the portal, so it is safe to repeat.
 """
 
 from __future__ import annotations
@@ -204,6 +216,11 @@ class ImportOutcome:
     ok: bool
     reason: str | None = None
     series: list[SeriesImport] = field(default_factory=list)
+    # Statistic ids that were wiped and rewritten by a resolution change.
+    # Empty on every ordinary poll, and empty on a rebuild that found
+    # nothing stored -- a first import is not a rebuild, and saying so
+    # would be alarming nonsense on a fresh install.
+    rebuilt: list[str] = field(default_factory=list)
 
     @property
     def imported(self) -> int:
@@ -249,30 +266,84 @@ def _metadata(statistic_id: str, name: str, service: str, kind: str) -> Statisti
     )
 
 
+async def _async_last_stored(
+    hass: HomeAssistant, statistic_id: str
+) -> tuple[float, float] | None:
+    """Return (start_ts, sum) of the newest stored point, or None.
+
+    Recorder DB reads must go through the recorder's own executor, not
+    `hass.async_add_executor_job` -- the recorder owns the session and a
+    read from a foreign thread races its writes.
+    """
+    last_stat = await get_instance(hass).async_add_executor_job(
+        get_last_statistics, hass, 1, statistic_id, True, {"sum"}
+    )
+    if not (rows := last_stat.get(statistic_id)):
+        return None
+    return rows[0]["start"], float(rows[0].get("sum") or 0.0)
+
+
+async def _async_clear_owned_statistics(
+    hass: HomeAssistant, statistic_ids: list[str]
+) -> list[str]:
+    """Wipe the given statistics; return the ids that actually held data.
+
+    Two properties this deliberately has:
+
+    - **It only ever touches ids built by `build_statistic_id`.** The
+      caller passes the ids for one service and meter, which are the only
+      ones this integration owns. Nothing else in the recorder is
+      reachable from here.
+    - **It probes before it deletes.** An id with nothing stored is left
+      alone and reported as untouched, so a "rebuild" on a fresh install
+      is indistinguishable from a first import -- no delete, no log, no
+      scary reason string on a sensor.
+
+    Ordering is safe without waiting: `async_clear_statistics` and
+    `async_add_external_statistics` both queue tasks onto the recorder's
+    single task queue, so the wipe is guaranteed to run before the
+    re-import behind it. The `sum` probe happens *before* the wipe is
+    queued, so it never races either.
+    """
+    existing = [
+        statistic_id
+        for statistic_id in statistic_ids
+        if await _async_last_stored(hass, statistic_id) is not None
+    ]
+    if not existing:
+        return []
+    _LOGGER.info(
+        "Clearing external statistics %s ahead of a full re-import",
+        ", ".join(existing),
+    )
+    get_instance(hass).async_clear_statistics(existing)
+    return existing
+
+
 async def _async_import_series(
     hass: HomeAssistant,
     statistic_id: str,
     metadata: StatisticMetaData,
     points: list[tuple[datetime, float]],
+    *,
+    rebuild: bool = False,
 ) -> SeriesImport:
-    """Import one series, resuming the running sum from what is stored."""
+    """Import one series, resuming the running sum from what is stored.
+
+    With `rebuild` the series has just been cleared, so there is nothing
+    to resume from and nothing to skip: the sum restarts at zero and
+    every point is written. Reading the last stored point here instead
+    would race the queued wipe.
+    """
     result = SeriesImport(statistic_id=statistic_id)
     if not points:
         return result
     result.latest = points[-1][0]
 
-    # Recorder DB reads must go through the recorder's own executor, not
-    # hass.async_add_executor_job -- the recorder owns the session and a
-    # read from a foreign thread races its writes.
-    last_stat = await get_instance(hass).async_add_executor_job(
-        get_last_statistics, hass, 1, statistic_id, True, {"sum"}
-    )
-
     total = 0.0
     last_start_ts: float | None = None
-    if rows := last_stat.get(statistic_id):
-        total = float(rows[0].get("sum") or 0.0)
-        last_start_ts = rows[0]["start"]
+    if not rebuild and (stored := await _async_last_stored(hass, statistic_id)):
+        last_start_ts, total = stored
 
     statistics: list[StatisticData] = []
     for start, value in points:
@@ -307,6 +378,7 @@ async def async_import_service(
     meter: str | None,
     usage_reads: list[Any],
     cost_reads: list[Any] | None,
+    rebuild: bool = False,
 ) -> ImportOutcome:
     """Import one service's usage (and optionally cost) statistics.
 
@@ -315,6 +387,13 @@ async def async_import_service(
     because none of them are failures of the integration -- they are
     states the portal is legitimately in (no data yet in the lag window,
     monthly-only gas, a service the account does not have).
+
+    `rebuild` requests a resolution change: wipe this service's
+    statistics and rewrite them from the reads supplied. It is scoped to
+    exactly the ids about to be rewritten -- a cost series that is
+    disabled or that failed the spacing guard is left alone rather than
+    deleted with nothing to replace it -- and it is idempotent, because
+    the portal can always be re-asked for the same window.
     """
     if not usage_reads:
         return ImportOutcome(ok=False, reason="the portal returned no reads")
@@ -330,13 +409,30 @@ async def async_import_service(
 
     spacing = check_import_spacing(usage_reads, MAX_STATISTICS_SPACING)
     if not spacing.ok:
+        # Requesting hourly does NOT guarantee hourly: PSE&G gas answers
+        # with monthly billing reads whatever was asked for. Nothing is
+        # cleared on this path -- refusing to import is not a reason to
+        # destroy what is already stored.
         _LOGGER.info("Skipping %s statistics import: %s", service, spacing.reason)
         return ImportOutcome(ok=False, reason=spacing.reason)
 
-    series: list[SeriesImport] = []
-
     consumption_id = build_statistic_id(service, meter, STAT_KIND_CONSUMPTION)
-    series.append(
+    cost_id: str | None = None
+    if cost_reads:
+        cost_spacing = check_import_spacing(cost_reads, MAX_STATISTICS_SPACING)
+        if cost_spacing.ok:
+            cost_id = build_statistic_id(service, meter, STAT_KIND_COST)
+        else:
+            _LOGGER.info(
+                "Skipping %s cost statistics import: %s", service, cost_spacing.reason
+            )
+
+    rebuilt: list[str] = []
+    if rebuild:
+        writing = [consumption_id] + ([cost_id] if cost_id else [])
+        rebuilt = await _async_clear_owned_statistics(hass, writing)
+
+    series: list[SeriesImport] = [
         await _async_import_series(
             hass,
             consumption_id,
@@ -347,29 +443,31 @@ async def async_import_service(
                 STAT_KIND_CONSUMPTION,
             ),
             to_hourly_points(usage_reads, "consumption"),
+            rebuild=rebuild,
         )
-    )
+    ]
 
-    if cost_reads:
-        cost_spacing = check_import_spacing(cost_reads, MAX_STATISTICS_SPACING)
-        if cost_spacing.ok:
-            cost_id = build_statistic_id(service, meter, STAT_KIND_COST)
-            series.append(
-                await _async_import_series(
-                    hass,
+    if cost_id:
+        series.append(
+            await _async_import_series(
+                hass,
+                cost_id,
+                _metadata(
                     cost_id,
-                    _metadata(
-                        cost_id,
-                        f"PSE&G {service} {meter} cost",
-                        service,
-                        STAT_KIND_COST,
-                    ),
-                    to_hourly_points(cost_reads, "provided_cost"),
-                )
+                    f"PSE&G {service} {meter} cost",
+                    service,
+                    STAT_KIND_COST,
+                ),
+                to_hourly_points(cost_reads or [], "provided_cost"),
+                rebuild=rebuild,
             )
-        else:
-            _LOGGER.info(
-                "Skipping %s cost statistics import: %s", service, cost_spacing.reason
-            )
+        )
 
-    return ImportOutcome(ok=True, series=series)
+    if rebuilt:
+        _LOGGER.info(
+            "Re-imported %s point(s) into %s at the new resolution",
+            sum(entry.imported for entry in series),
+            ", ".join(rebuilt),
+        )
+
+    return ImportOutcome(ok=True, series=series, rebuilt=rebuilt)
