@@ -1,2 +1,6 @@
 aiohttp>=3.8
 pytest>=8
+# Brings Home Assistant itself, plus pytest-asyncio and the recorder test
+# fixtures. Required by tests/ha/; the library suite in tests/ skips
+# itself when this is absent.
+pytest-homeassistant-custom-component>=0.13

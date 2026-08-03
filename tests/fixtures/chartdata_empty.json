@@ -1,0 +1,22 @@
+{
+    "AjaxResults": [],
+    "Data": {
+        "series": [
+            {
+                "name": null,
+                "visible": false,
+                "data": []
+            },
+            {
+                "name": "Meter #000000012345 (Residential Service (RS))",
+                "visible": true,
+                "data": []
+            },
+            {
+                "name": "Temperature",
+                "visible": true,
+                "data": []
+            }
+        ]
+    }
+}

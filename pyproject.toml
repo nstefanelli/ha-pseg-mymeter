@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = ["aiohttp>=3.8"]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-homeassistant-custom-component>=0.13"]
 
 [project.urls]
 "Homepage" = "https://github.com/nstefanelli/ha-pseg-mymeter"
@@ -19,3 +19,6 @@ test = ["pytest>=8"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = [".git", ".mypy_cache", ".ruff_cache"]
+# Required by pytest-homeassistant-custom-component: the Home Assistant
+# tests under tests/ha/ are plain `async def` with no marker.
+asyncio_mode = "auto"
