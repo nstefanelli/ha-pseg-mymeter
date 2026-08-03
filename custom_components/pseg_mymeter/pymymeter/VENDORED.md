@@ -128,7 +128,22 @@ and reports a plain-English `reason` so the integration can **fail soft**
 — skipping the import and saying why, so enabling gas before its daily
 feed exists simply starts working the day the feed appears.
 
-### 5. Blocking-I/O warnings documented (`pymymeter.py`)
+### 5. Last-ChartData series names exposed (`pymymeter.py`)
+
+`_async_get_pseg_points()` now records `last_series_names` (every named
+series the portal returned) and `last_selected_series` (the one the
+selection rule took) on the `MyMeter` instance.
+
+Purely additive, and needed by the HA layer for two things. The meter
+number in every statistic id is parsed out of the selected series name,
+so that a meter swap starts a new series instead of welding a new
+meter's readings onto the old meter's running total. And on a
+net-metered solar account the portal may expose delivered / received /
+netted series — if `select_meter_series()` ever picks the wrong one, the
+offered list is the only evidence that would exist. The integration logs
+it once per poll and surfaces it on the diagnostic sensors.
+
+### 6. Blocking-I/O warnings documented (`pymymeter.py`)
 
 `cookie_file` / `save_cookies()` and `print_data()` do synchronous file
 I/O. They are unchanged but now carry explicit "do not call from an

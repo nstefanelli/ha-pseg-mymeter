@@ -89,6 +89,13 @@ class MyMeter:
         )
         self.variant: PortalVariant = PortalVariant(variant)
         self._service_type: str | None = None
+        # Observability for the last ChartData pull. A net-metered solar
+        # account can expose delivered/received/netted series, and the
+        # selection rule picks exactly one -- consumers need to be able
+        # to see what was on offer and what was taken, or a silently
+        # wrong pick is undetectable.
+        self.last_series_names: list[str] = []
+        self.last_selected_series: str | None = None
 
     async def _async_get_verification_token(self) -> str | None:
         url = f"{self.host}/"
@@ -332,7 +339,13 @@ class MyMeter:
         payload = json.loads(await self._fetch_page(data_url))
         self.save_cookies()
 
+        self.last_series_names = [
+            str(entry.get("name"))
+            for entry in (payload.get("Data") or {}).get("series") or []
+            if entry.get("name")
+        ]
         series = select_meter_series(payload)
+        self.last_selected_series = series.get("name") if series else None
         if series is None:
             raise DataException("No meter series in ChartData response.")
         return parse_series_points(series), unit
