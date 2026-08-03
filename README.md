@@ -160,6 +160,40 @@ replaying trimmed, anonymized captures from the live portal, and the
 runtime suite additionally patches `async_create_clientsession` in both
 call sites so a socket cannot be opened by accident.
 
+## Security and privacy
+
+**Your PSE&G password is stored in plain text** in Home Assistant's
+`config/.storage/core.config_entries`, like every other HA integration
+that authenticates with a password. Two things follow from that, and
+they matter more here than usual because this is a **PSE&G My Account**
+credential — the same login as your billing and payment details:
+
+- Anything that can read your `config` directory can read it. If you
+  expose `/config` over Samba/CIFS, or back it up to a NAS or an
+  off-site target, that credential travels with it.
+- It is captured in Home Assistant snapshots and any backup of them.
+
+The integration does what it can on its side: session cookies are kept
+in a private cookie jar (not HA's shared client session, so no other
+integration sees them), diagnostics downloads redact the password,
+cookies, `sessionToken` and `stateToken`, and no SAML response or
+`Set-Cookie` header is ever logged.
+
+If your account offers a lower-privilege portal-only login, prefer it.
+
+### For contributors
+
+This repository contains **no credentials, tokens, cookies or real
+account identifiers**, in the working tree or in git history. Test
+fixtures are anonymized captures: meter numbers are placeholders, the
+SAML blob decodes to `<samlp:Response>fake</samlp:Response>`, tokens are
+literal strings like `FakeSessionToken`, phone numbers are `XXX`-masked
+and e-mail addresses use `example.com`.
+
+Please keep it that way — when adding a fixture from a live session,
+scrub the meter/account number, any `SAMLResponse`, every `Set-Cookie`
+value, and both Okta token fields before committing.
+
 ## Credits
 
 The portal client is derived from
