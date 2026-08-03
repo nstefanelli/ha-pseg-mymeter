@@ -8,11 +8,10 @@ It imports your electric and gas usage as **external statistics**, the
 same shape the built-in `opower` integration uses — the portal's data is
 one to two days delayed, so this is deliberately *not* a live sensor.
 
-> **Status: functional, not yet run against a live account.** The
-> config flow, coordinator, statistics import and diagnostic sensors are
-> all in place and covered by an offline test suite. Nothing has been
-> exercised against the real portal from inside Home Assistant yet, so
-> treat the first setup as the smoke test.
+> **Status: running in production.** First live import on 2026-08-03
+> brought in a year of daily electric reads. The whole test suite is
+> offline, so anything not exercised by a live poll is still only as
+> good as the captured fixtures behind it.
 
 ## Installation
 
@@ -25,11 +24,70 @@ one to two days delayed, so this is deliberately *not* a live sensor.
    MySmartEnergy.** Enter your PSE&G My Account email and password, then
    the one-time code that gets texted to you.
 4. **Settings → Devices & Services → PSE&G MySmartEnergy → Configure**
-   for the poll interval, which services to import, and whether to
-   import cost.
+   for the options below.
 
 If you mistype the code, just retype it — no new code is sent and the
 one on your phone is still valid.
+
+## Options
+
+| Option | Values | Default | Notes |
+|---|---|---|---|
+| **Update interval (hours)** | 1–24 | 12 | How often to poll. The source data is one to two days delayed, so more often buys nothing and each poll may cost an SMS. Applied in place — never signs you out. |
+| **Services to import** | Electric, Gas | Electric | Gas is importable only once PSE&G publishes daily reads instead of monthly billing reads. Selecting it early is harmless: the import is skipped with a stated reason and starts working by itself. |
+| **Also import cost data** | on / off | off | Imports the portal's dollar series as separate statistics, for bill reconciliation. |
+| **Data resolution** | Hourly, Daily | Hourly | How fine-grained the readings are. **Changing this clears the affected statistics and re-imports the full window at the new resolution** — see below. |
+
+### Why only hourly and daily
+
+The portal offers 15-minute, 30-minute, hourly, daily, weekly, monthly
+and billing intervals. Only two of them are safe or useful:
+
+- **Sub-hourly** data gets re-aggregated into hourly buckets by the
+  recorder, because that is what an external statistic *is*. It would
+  cost two to four times the fetching for byte-identical stored data.
+- **Weekly and coarser** would drop a whole period's kWh or CCF into a
+  single hourly bucket — the exact corruption the spacing guard exists
+  to refuse, and one that can only be undone by wiping the statistic.
+
+Hourly is the default because it is the finest resolution Home Assistant
+can actually keep.
+
+### What happens when you change it
+
+Statistics store a *running sum*, and the import skips everything at or
+before the last stored point. So a naive switch to hourly would appear to
+do nothing at all until the next new day, and would then weld fine points
+onto a year of coarse ones inside one statistic.
+
+Instead, the integration notices the resolution recorded for the stored
+data no longer matches the option, and on the next poll it:
+
+1. clears the statistic IDs it owns for the affected services — only the
+   ones it is about to rewrite, so a cost series it is not re-importing
+   is never deleted with nothing to replace it;
+2. re-fetches the **full lookback window — 365 days at either
+   resolution** — and re-imports it from a zeroed sum;
+3. says so at `INFO` in the log and on the diagnostic sensors'
+   `status` / `reason` / `*_rebuilt_statistic_ids` attributes.
+
+A year of hourly reads is ~8,760 rows per meter, which is the shape the
+recorder is built for. Fetching a *shorter* hourly window would leave
+everything older than it still at daily resolution inside the same
+statistic — a permanent granularity seam, which is the defect this whole
+mechanism exists to remove. The rebuild is idempotent and safe to repeat:
+the source data is always re-fetchable from the portal.
+
+Upgrading from 0.2.x is this same path: 0.2.x always imported daily, so
+the new hourly default is detected as a change and the statistic is
+rebuilt once. On a fresh install the rebuild finds nothing to clear and
+is indistinguishable from an ordinary first import.
+
+**Requesting hourly does not guarantee hourly.** PSE&G gas returns
+monthly billing reads whatever interval is asked for. The spacing guard
+measures what actually came back, so those are still skipped with a
+stated reason — and nothing is cleared on that path, because there is
+nothing to put back.
 
 ## What you get
 
@@ -93,6 +151,14 @@ Things that are easy to get wrong here, and were:
   than 26 h. Selecting gas early is harmless: the import is skipped with
   a stated reason and starts working by itself the day daily reads
   appear.
+- **The interval you ask for is a request, not a contract.** Every guard
+  here measures the spacing of the points that actually arrived. Trusting
+  the requested interval is what would let a month of gas into an hourly
+  bucket.
+- **Changing resolution has to wipe before it writes.** Sum continuity
+  makes the import skip anything at or before the last stored point,
+  which turns a naive daily→hourly switch into a silent no-op followed by
+  a permanent coarse/fine seam. See [Options](#options).
 - **Electric is not a second grid source.** HA *sums* grid consumption
   sources, so adding it to the Energy dashboard would double every kWh,
   dollar and CO₂ figure. Import it as a standalone statistic and chart it
@@ -124,6 +190,7 @@ custom_components/pseg_mymeter/
 ├── coordinator.py         # session handling and polling
 ├── statistics_import.py   # timestamps, statistic ids, sum continuity
 ├── cookies.py             # Store-backed cookie persistence
+├── state.py               # what resolution the stored statistics are at
 ├── sensor.py              # the two diagnostic timestamps
 ├── diagnostics.py
 ├── strings.json + translations/en.json
