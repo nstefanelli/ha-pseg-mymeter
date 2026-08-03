@@ -112,7 +112,23 @@ Okta occasionally rotates the `stateToken` alongside a rejection, so the
 in-flight challenge adopts any `stateToken` present in the response
 before the retry.
 
-### 4. Blocking-I/O warnings documented (`pymymeter.py`)
+### 4. `helpers.py` added (new file)
+
+Not upstream. Provides `min_read_spacing()` and `check_import_spacing()`
+so the HA layer can refuse to import a series coarser than
+`MAX_STATISTICS_SPACING` (26 h).
+
+This exists because the portal caps granularity at what the meter
+records and silently ignores the requested interval: PSE&G gas returns
+**monthly billing reads** even when daily data is requested. A month's
+CCF landing in a single hourly bucket corrupts the Energy dashboard, and
+undoing it requires wiping the statistic. The guard measures the spacing
+actually returned rather than trusting the interval that was asked for,
+and reports a plain-English `reason` so the integration can **fail soft**
+— skipping the import and saying why, so enabling gas before its daily
+feed exists simply starts working the day the feed appears.
+
+### 5. Blocking-I/O warnings documented (`pymymeter.py`)
 
 `cookie_file` / `save_cookies()` and `print_data()` do synchronous file
 I/O. They are unchanged but now carry explicit "do not call from an
