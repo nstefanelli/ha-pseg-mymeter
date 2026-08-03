@@ -351,6 +351,11 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
                 _LOGGER.debug("No %s cost data returned: %s", service, err)
             except (aiohttp.ClientError, TimeoutError) as err:
                 raise UpdateFailed(f"Fetching {service} cost failed: {err}") from err
+            except (TokenErrorException, ValueError) as err:
+                # Cost is a bonus series; never let it take usage down
+                # with it, because usage is the one feeding the Energy
+                # dashboard.
+                _LOGGER.warning("Fetching %s cost failed: %s", service, err)
 
         outcome: ImportOutcome = await async_import_service(
             self.hass,

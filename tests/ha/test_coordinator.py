@@ -183,6 +183,30 @@ class TestPolling:
         assert state.imported == 0
         assert state.reason
 
+    async def test_missing_cost_series_does_not_sink_usage(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """Cost is a bonus; usage is what feeds the Energy dashboard."""
+        portal.logged_in = True
+        entry = await setup_entry(
+            hass,
+            make_entry(
+                cookies=STORED_COOKIE,
+                options={
+                    CONF_SCAN_INTERVAL_HOURS: 12,
+                    CONF_SERVICES: [SERVICE_ELECTRIC],
+                    CONF_IMPORT_COST: True,
+                },
+            ),
+        )
+
+        assert entry.state is ConfigEntryState.LOADED
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.status == STATUS_OK
+        assert state.statistic_ids == [
+            "pseg_mymeter:electric_000000012345_consumption"
+        ]
+
 
 class TestOptionsApplication:
     """Only the changes that need a reload get one."""
