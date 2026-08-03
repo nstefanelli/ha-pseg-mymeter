@@ -1,0 +1,68 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "PSE&G MySmartEnergy",
+        "description": "Sign in with your PSE&G My Account credentials. PSE&G enforces multi-factor authentication, so a one-time code will be sent to you on the next step.",
+        "data": {
+          "username": "Email address",
+          "password": "Password"
+        },
+        "data_description": {
+          "username": "The email address you use at mysmartenergy.nj.pseg.com",
+          "password": "Your PSE&G My Account password"
+        }
+      },
+      "mfa": {
+        "title": "Two-factor authentication",
+        "description": "Enter the verification code sent to {phone_number}. If the code is wrong you can try again without a new code being sent.",
+        "data": {
+          "code": "Verification code"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate PSE&G MySmartEnergy",
+        "description": "The saved session for {username} is no longer valid. Re-enter your password to sign in again.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the PSE&G portal",
+      "invalid_auth": "Invalid email address or password",
+      "invalid_code": "That verification code was not accepted. Check the code and try again.",
+      "code_expired": "The verification session expired. A new code will be sent.",
+      "account_locked": "The PSE&G account is locked out. Unlock it at pseg.com before retrying.",
+      "no_services": "No electric or gas service was found on this account",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "This PSE&G account is already configured",
+      "reauth_successful": "Re-authentication was successful",
+      "unique_id_mismatch": "The credentials belong to a different PSE&G account than the one being re-authenticated"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "PSE&G MySmartEnergy options",
+        "data": {
+          "scan_interval_hours": "Update interval (hours)",
+          "services": "Services to import",
+          "import_cost": "Also import cost data"
+        },
+        "data_description": {
+          "scan_interval_hours": "How often to poll the portal, 1-24 hours. The portal data is one to two days delayed, so polling more often than the default 12 hours adds login and lockout risk without adding data.",
+          "services": "Electric works today. Gas only becomes importable once PSE&G publishes daily reads instead of monthly billing reads; selecting it early is harmless and starts working by itself.",
+          "import_cost": "Import the portal's dollar series as separate statistics, for bill reconciliation."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "monthly_reads_only": {
+      "message": "{service} data is monthly-only, so it was not imported. Monthly reads cannot be filed into hourly statistics."
+    }
+  }
+}

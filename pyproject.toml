@@ -1,0 +1,21 @@
+[project]
+name = "ha-pseg-mymeter"
+version = "0.1.0"
+description = "Home Assistant integration for PSE&G New Jersey (MySmartEnergy / MyMeter) energy statistics"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.13"
+# The vendored pymymeter needs only aiohttp, which Home Assistant core
+# already provides — hence the empty `requirements` in manifest.json.
+dependencies = ["aiohttp>=3.8"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+"Homepage" = "https://github.com/nstefanelli/ha-pseg-mymeter"
+"Bug Tracker" = "https://github.com/nstefanelli/ha-pseg-mymeter/issues"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [".git", ".mypy_cache", ".ruff_cache"]

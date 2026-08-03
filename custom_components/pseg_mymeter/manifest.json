@@ -1,0 +1,20 @@
+{
+  "domain": "pseg_mymeter",
+  "name": "PSE&G MySmartEnergy",
+  "codeowners": [
+    "@nstefanelli"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "recorder"
+  ],
+  "documentation": "https://github.com/nstefanelli/ha-pseg-mymeter",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/nstefanelli/ha-pseg-mymeter/issues",
+  "loggers": [
+    "custom_components.pseg_mymeter"
+  ],
+  "requirements": [],
+  "version": "0.1.0"
+}
