@@ -50,6 +50,31 @@ DEFAULT_SERVICES: Final = [SERVICE_ELECTRIC]
 CONF_IMPORT_COST: Final = "import_cost"
 DEFAULT_IMPORT_COST: Final = False
 
+# Granularity to request from the portal. Exactly two choices, because
+# every other value the portal offers is a trap:
+#
+# - 15/30 minute reads would be re-aggregated into hourly buckets by the
+#   recorder anyway, so they cost 2-4x the fetch for identical stored
+#   data.
+# - Weekly, monthly and billing reads would drop a whole period's kWh or
+#   CCF into a single hourly bucket -- exactly the unfixable corruption
+#   `check_import_spacing` exists to refuse.
+#
+# HOURLY is the default because HA's external statistics *are* hourly
+# buckets, so it is the only setting that loses nothing.
+CONF_DATA_INTERVAL: Final = "data_interval"
+DATA_INTERVAL_HOURLY: Final = "hourly"
+DATA_INTERVAL_DAILY: Final = "daily"
+DATA_INTERVALS: Final = [DATA_INTERVAL_HOURLY, DATA_INTERVAL_DAILY]
+DEFAULT_DATA_INTERVAL: Final = DATA_INTERVAL_HOURLY
+
+# What 0.2.x did unconditionally. An entry with no recorded interval is
+# therefore assumed to have been importing DAILY, which is what makes the
+# upgrade to a HOURLY default detect itself as a resolution change and
+# rebuild the statistic. On a genuinely fresh install the rebuild finds
+# nothing to clear and degrades into an ordinary first import.
+LEGACY_DATA_INTERVAL: Final = DATA_INTERVAL_DAILY
+
 # How far back to ask the portal for on the very first import, and how
 # far back to re-ask once a statistic already exists. The overlap on
 # subsequent polls is deliberate: the portal revises recent reads, and
@@ -57,6 +82,29 @@ DEFAULT_IMPORT_COST: Final = False
 # anyway, so re-asking costs nothing and closes gaps.
 INITIAL_LOOKBACK_DAYS: Final = 365
 INCREMENTAL_LOOKBACK_DAYS: Final = 14
+
+# First-run (and post-resolution-change) window, per resolution. Both are
+# a year, and that is a decision rather than an oversight:
+#
+# - A year of hourly reads is ~8,760 rows per meter. That is the shape
+#   the recorder is built for -- external statistics are hourly buckets,
+#   and `opower` imports multiple years of hourly data routinely -- and
+#   it is still a single ChartData request either way.
+# - Fetching a *shorter* hourly window would leave everything older than
+#   it either empty or, worse, still at daily resolution inside the same
+#   statistic: a permanent granularity seam, which is the precise defect
+#   the rebuild-on-change exists to remove.
+#
+# They are named separately so the hourly window can be shortened on its
+# own if the portal turns out to truncate long hourly ranges, without
+# quietly shortening the daily history too. The rebuild is idempotent, so
+# widening it again later is safe.
+HOURLY_INITIAL_LOOKBACK_DAYS: Final = 365
+DAILY_INITIAL_LOOKBACK_DAYS: Final = INITIAL_LOOKBACK_DAYS
+INITIAL_LOOKBACK_DAYS_BY_INTERVAL: Final[dict[str, int]] = {
+    DATA_INTERVAL_HOURLY: HOURLY_INITIAL_LOOKBACK_DAYS,
+    DATA_INTERVAL_DAILY: DAILY_INITIAL_LOOKBACK_DAYS,
+}
 
 # The query window is padded on both ends because the portal's
 # unixTimeStart/unixTimeEnd bounds are interpreted in the same
@@ -86,3 +134,11 @@ STATUS_ERROR: Final = "error"
 # killed live sessions cannot occur here.
 STORAGE_KEY: Final = f"{DOMAIN}.cookies"
 STORAGE_VERSION: Final = 1
+
+# Import state (helpers.storage.Store). Currently just the resolution the
+# statistics on disk were built at. Kept out of the config entry on
+# purpose: it is a fact about what the recorder already contains, not a
+# user setting, and writing it back into the entry would re-enter the
+# options update listener on every poll.
+STATE_STORAGE_KEY: Final = f"{DOMAIN}.import_state"
+STATE_STORAGE_VERSION: Final = 1

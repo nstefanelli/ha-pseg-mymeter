@@ -57,12 +57,14 @@
         "data": {
           "scan_interval_hours": "Update interval (hours)",
           "services": "Services to import",
-          "import_cost": "Also import cost data"
+          "import_cost": "Also import cost data",
+          "data_interval": "Data resolution"
         },
         "data_description": {
           "scan_interval_hours": "How often to poll the portal, 1-24 hours. The portal data is one to two days delayed, so polling more often than the default 12 hours adds login and lockout risk without adding data. Changing this takes effect immediately and does not sign you out.",
           "services": "Electric works today. Gas only becomes importable once PSE&G publishes daily reads instead of monthly billing reads; selecting it early is harmless and starts working by itself.",
-          "import_cost": "Import the portal's dollar series as separate statistics, for bill reconciliation."
+          "import_cost": "Import the portal's dollar series as separate statistics, for bill reconciliation.",
+          "data_interval": "How fine-grained the imported readings should be. Home Assistant stores statistics in hourly buckets, so hourly is the most detail that can be kept and is the default. Changing this clears the affected statistics and re-imports the last year at the new resolution, because mixing coarse and fine points in one statistic cannot be repaired afterwards. Your readings are re-fetched from PSE&G, so nothing is lost. The portal still decides what it actually has: gas returns monthly billing reads whatever is asked for, and those continue to be skipped."
         }
       }
     }
@@ -72,6 +74,12 @@
       "options": {
         "electric": "Electric",
         "gas": "Gas"
+      }
+    },
+    "data_interval": {
+      "options": {
+        "hourly": "Hourly (recommended)",
+        "daily": "Daily"
       }
     }
   },

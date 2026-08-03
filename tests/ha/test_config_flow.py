@@ -15,11 +15,15 @@ from homeassistant.data_entry_flow import FlowResultType, InvalidData
 
 from custom_components.pseg_mymeter.const import (
     CONF_COOKIES,
+    CONF_DATA_INTERVAL,
     CONF_IMPORT_COST,
     CONF_PASSWORD,
     CONF_SCAN_INTERVAL_HOURS,
     CONF_SERVICES,
     CONF_USERNAME,
+    DATA_INTERVAL_DAILY,
+    DATA_INTERVAL_HOURLY,
+    DEFAULT_DATA_INTERVAL,
     DOMAIN,
     SERVICE_ELECTRIC,
     SERVICE_GAS,
@@ -268,7 +272,7 @@ class TestReauth:
 
 
 class TestOptionsFlow:
-    """Three settings, round-tripped."""
+    """Four settings, round-tripped."""
 
     async def test_round_trip(self, hass: HomeAssistant, portal: FakePortal) -> None:
         portal.logged_in = True
@@ -287,6 +291,7 @@ class TestOptionsFlow:
                 CONF_SCAN_INTERVAL_HOURS: 6,
                 CONF_SERVICES: [SERVICE_ELECTRIC, SERVICE_GAS],
                 CONF_IMPORT_COST: True,
+                CONF_DATA_INTERVAL: DATA_INTERVAL_DAILY,
             },
         )
         await hass.async_block_till_done()
@@ -295,7 +300,89 @@ class TestOptionsFlow:
             CONF_SCAN_INTERVAL_HOURS: 6,
             CONF_SERVICES: [SERVICE_ELECTRIC, SERVICE_GAS],
             CONF_IMPORT_COST: True,
+            CONF_DATA_INTERVAL: DATA_INTERVAL_DAILY,
         }
+
+    async def test_data_interval_defaults_to_hourly(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """Omitting the field must not silently mean "daily" again.
+
+        `vol.Required` with a default fills the value in, so a form
+        submitted without touching the new control still records the
+        resolution explicitly rather than leaving it unset.
+        """
+        portal.logged_in = True
+        entry = make_entry()
+        entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_SCAN_INTERVAL_HOURS: 12,
+                CONF_SERVICES: [SERVICE_ELECTRIC],
+                CONF_IMPORT_COST: False,
+            },
+        )
+        await hass.async_block_till_done()
+        assert entry.options[CONF_DATA_INTERVAL] == DEFAULT_DATA_INTERVAL
+        assert DEFAULT_DATA_INTERVAL == DATA_INTERVAL_HOURLY
+
+    @pytest.mark.parametrize(
+        "interval", [DATA_INTERVAL_HOURLY, DATA_INTERVAL_DAILY]
+    )
+    async def test_both_resolutions_are_accepted(
+        self, hass: HomeAssistant, portal: FakePortal, interval: str
+    ) -> None:
+        portal.logged_in = True
+        entry = make_entry()
+        entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_SCAN_INTERVAL_HOURS: 12,
+                CONF_SERVICES: [SERVICE_ELECTRIC],
+                CONF_IMPORT_COST: False,
+                CONF_DATA_INTERVAL: interval,
+            },
+        )
+        await hass.async_block_till_done()
+        assert entry.options[CONF_DATA_INTERVAL] == interval
+
+    @pytest.mark.parametrize("interval", ["monthly", "15min", "bill", ""])
+    async def test_unsupported_resolutions_are_rejected(
+        self, hass: HomeAssistant, portal: FakePortal, interval: str
+    ) -> None:
+        """The two allowed values are the whole safety argument.
+
+        Sub-hourly data would be re-aggregated into the same buckets, and
+        anything coarser than daily would drop a period's worth of energy
+        into one hourly bucket -- unfixable without wiping the statistic.
+        """
+        portal.logged_in = True
+        entry = make_entry()
+        entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        with pytest.raises(InvalidData):
+            await hass.config_entries.options.async_configure(
+                result["flow_id"],
+                {
+                    CONF_SCAN_INTERVAL_HOURS: 12,
+                    CONF_SERVICES: [SERVICE_ELECTRIC],
+                    CONF_IMPORT_COST: False,
+                    CONF_DATA_INTERVAL: interval,
+                },
+            )
 
     @pytest.mark.parametrize("hours", [1, 24])
     async def test_bounds_are_accepted(

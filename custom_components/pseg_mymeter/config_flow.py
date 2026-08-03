@@ -44,11 +44,14 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_COOKIES,
+    CONF_DATA_INTERVAL,
     CONF_IMPORT_COST,
     CONF_PASSWORD,
     CONF_SCAN_INTERVAL_HOURS,
     CONF_SERVICES,
     CONF_USERNAME,
+    DATA_INTERVALS,
+    DEFAULT_DATA_INTERVAL,
     DEFAULT_IMPORT_COST,
     DEFAULT_SCAN_INTERVAL_HOURS,
     DEFAULT_SERVICES,
@@ -348,7 +351,16 @@ class PsegMyMeterConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class PsegMyMeterOptionsFlow(OptionsFlow):
-    """Exactly three settings, all on one screen."""
+    """Exactly four settings, all on one screen.
+
+    Changing `data_interval` is the only one with a consequence beyond
+    the next poll: it makes every stored point the wrong shape, so the
+    entry reloads and the first poll afterwards clears and re-imports the
+    affected statistics. That is handled in `__init__` and the
+    coordinator, not here -- an options flow that quietly deleted a
+    year of statistics from inside `async_create_entry` would be a
+    booby trap.
+    """
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -362,6 +374,7 @@ class PsegMyMeterOptionsFlow(OptionsFlow):
                     ),
                     CONF_SERVICES: user_input[CONF_SERVICES],
                     CONF_IMPORT_COST: user_input[CONF_IMPORT_COST],
+                    CONF_DATA_INTERVAL: user_input[CONF_DATA_INTERVAL],
                 }
             )
 
@@ -397,6 +410,17 @@ class PsegMyMeterOptionsFlow(OptionsFlow):
                     CONF_IMPORT_COST,
                     default=options.get(CONF_IMPORT_COST, DEFAULT_IMPORT_COST),
                 ): BooleanSelector(),
+                vol.Required(
+                    CONF_DATA_INTERVAL,
+                    default=options.get(CONF_DATA_INTERVAL, DEFAULT_DATA_INTERVAL),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=DATA_INTERVALS,
+                        multiple=False,
+                        mode=SelectSelectorMode.DROPDOWN,
+                        translation_key="data_interval",
+                    )
+                ),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)
