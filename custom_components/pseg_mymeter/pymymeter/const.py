@@ -7,7 +7,15 @@ from enum import StrEnum
 
 @dataclass
 class UsageRead:
-    """Power Usage Data."""
+    """Power Usage Data.
+
+    `start_time`/`end_time` are **tz-aware UTC datetimes carrying local
+    wall time** -- the portal stamps local midnight as 00:00 UTC (proven
+    by a DST cross-check, see the pymymeter module docstring). Consumers
+    must reinterpret them as local time (in HA:
+    `dt_util.start_of_local_day(...)`), not as true instants. They are
+    never naive: HA's recorder rejects naive timestamps outright.
+    """
 
     start_time: datetime
     end_time: datetime
@@ -33,7 +41,11 @@ class Service:
 
 @dataclass
 class CostRead:
-    """Cost Usage Data."""
+    """Cost Usage Data.
+
+    Same timestamp semantics as :class:`UsageRead`: tz-aware UTC
+    carrying local wall time.
+    """
 
     start_time: datetime
     end_time: datetime

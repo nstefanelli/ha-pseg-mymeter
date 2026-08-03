@@ -56,3 +56,42 @@ executor. Notes on the replacement:
 
 `tests/test_parsers.py` was left byte-for-byte as vendored, so it is
 evidence of behavioral parity rather than a rewritten target.
+
+### 2. Timestamps are tz-aware (`pymymeter.py`, `const.py`)
+
+Upstream produced naive datetimes via
+`datetime.fromtimestamp(ts / 1000, tz=timezone.utc).replace(tzinfo=None)`
+at three sites. HA's recorder rejects naive timestamps outright
+(`raise HomeAssistantError("Naive timestamp...")`), so every read was
+unusable as a statistic. The `.replace(tzinfo=None)` is gone.
+
+**The timezone *semantics* were deliberately left alone.** Read this
+before "fixing" them:
+
+> The portal emits **local wall time stamped as UTC**. Proven by a DST
+> cross-check against the live portal (2026-08-03): a June point and a
+> December point both land on exactly 00:00 UTC. If those epochs were
+> true instants at local midnight they would differ by an hour across
+> the DST boundary (04:00 UTC in EDT vs 05:00 UTC in EST). They do not.
+
+So the library returns exactly what the portal sent, as tz-aware UTC.
+**Consumers must reinterpret these as local wall time**, not as true
+instants — in Home Assistant:
+
+```python
+dt_util.start_of_local_day(read.start_time.replace(tzinfo=None))
+```
+
+Never `dt_util.utc_from_timestamp`. Getting this wrong misfiles every
+reading by a day, and undoing it means wiping the whole statistic.
+`tests/test_timestamps.py` pins both halves: awareness *and* that the
+wall-clock fields are not shifted.
+
+### 3. Blocking-I/O warnings documented (`pymymeter.py`)
+
+`cookie_file` / `save_cookies()` and `print_data()` do synchronous file
+I/O. They are unchanged but now carry explicit "do not call from an
+event loop" docstrings. **The integration must not set `cookie_file`** —
+it persists the jar with `homeassistant.helpers.storage.Store` instead.
+(The old "never persist cookies" rule came from multi-process jar
+clobbering, which cannot happen inside HA's single process.)

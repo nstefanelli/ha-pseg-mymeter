@@ -1,4 +1,32 @@
-"""Retreive data from mymeter."""
+"""Retreive data from mymeter.
+
+.. important:: **Timestamp semantics -- read before consuming reads.**
+
+   Every ``start_time``/``end_time`` on a :class:`~.const.UsageRead` or
+   :class:`~.const.CostRead` is a **timezone-aware UTC datetime that
+   carries local wall time**, because that is what the portal sends.
+
+   Proven by a DST cross-check against the live PSE&G portal
+   (2026-08-03): a June point and a December point both land on exactly
+   00:00 UTC. If those epochs were true instants at local midnight they
+   would differ by an hour across the DST boundary (04:00 UTC in EDT vs
+   05:00 UTC in EST). They do not, so the portal is stamping local
+   midnight as if it were UTC midnight.
+
+   This library deliberately does **not** "fix" that -- it returns what
+   the portal sent, made tz-aware so Home Assistant's recorder accepts
+   it (the recorder rejects naive timestamps outright). Consumers must
+   reinterpret the wall-clock fields as local time, e.g. in HA::
+
+       dt_util.start_of_local_day(read.start_time.replace(tzinfo=None))
+
+   Treating them as true instants misfiles every reading by a day.
+
+.. note:: ``cookie_file`` / :meth:`MyMeter.save_cookies` and
+   :meth:`MyMeter.print_data` do blocking file I/O. Do not use them from
+   an asyncio event loop (inside Home Assistant, persist cookies with
+   ``helpers.storage.Store`` instead).
+"""
 
 import contextlib
 import json
@@ -123,6 +151,10 @@ class MyMeter:
         Called automatically after successful logins and data pulls;
         harmless no-op when cookie_file is unset or the jar does not
         support save() (aiohttp.CookieJar does).
+
+        **Blocking file I/O.** Do not configure `cookie_file` inside
+        Home Assistant; persist the jar with `helpers.storage.Store`
+        instead.
         """
         if self.cookie_file is None:
             return
@@ -168,6 +200,12 @@ class MyMeter:
 
         Only meaningful for OktaSamlAuth; verifies the passcode against
         the in-flight challenge and completes the SAML flow.
+
+        On `MfaInvalidPasscode` the challenge is still live: call this
+        again with a corrected code rather than restarting async_login(),
+        which would send a new SMS. `MfaChallengeExpired` means the
+        challenge is dead and the login must be restarted;
+        `AccountLockedOut` means stop retrying.
         """
         if not isinstance(self.auth, OktaSamlAuth):
             raise InvalidAuth("MFA completion requires OktaSamlAuth")
@@ -307,6 +345,10 @@ class MyMeter:
         Point spacing is inferred from consecutive timestamps rather than
         the requested interval, because the portal may return coarser
         data than requested (e.g. monthly gas billing reads).
+
+        Datetimes are tz-aware UTC carrying local wall time -- see the
+        module docstring. Never strip the tzinfo: HA's recorder rejects
+        naive timestamps outright.
         """
         if not points:
             return []
@@ -318,8 +360,7 @@ class MyMeter:
             trailing_diff = self.usage_interval.to_timedelta()
 
         starts = [
-            datetime.fromtimestamp(ts / 1000, tz=timezone.utc).replace(tzinfo=None)
-            for ts, _ in points
+            datetime.fromtimestamp(ts / 1000, tz=timezone.utc) for ts, _ in points
         ]
         intervals: list[tuple[datetime, datetime, float]] = []
         for index, ((_, value), start_time) in enumerate(zip(points, starts)):
@@ -380,9 +421,8 @@ class MyMeter:
         result: list[UsageRead] = []
         for data in data_series:
             s = data.get("x")
-            start_time = datetime.fromtimestamp(s / 1000, tz=timezone.utc).replace(
-                tzinfo=None
-            )
+            # tz-aware UTC carrying local wall time; see module docstring.
+            start_time = datetime.fromtimestamp(s / 1000, tz=timezone.utc)
             end_time = start_time + time_diff
             consumption = data.get("y")
             result.append(
@@ -436,9 +476,8 @@ class MyMeter:
         result: list[CostRead] = []
         for data in data_series:
             s = data.get("x")
-            start_time = datetime.fromtimestamp(s / 1000, tz=timezone.utc).replace(
-                tzinfo=None
-            )
+            # tz-aware UTC carrying local wall time; see module docstring.
+            start_time = datetime.fromtimestamp(s / 1000, tz=timezone.utc)
             end_time = start_time + time_diff
             cost = data.get("y")
             result.append(
@@ -501,7 +540,11 @@ class MyMeter:
         end_date: Optional[datetime] = None,
         cost_or_consumption: UsageType = UsageType.CONSUMPTION,
     ) -> None:
-        """Print data to file."""
+        """Print data to file (debug helper).
+
+        **Blocking file I/O** -- never call this from an event loop. Kept
+        for parity with upstream; the HA integration does not use it.
+        """
         data = await self._async_get_dated_data(
             start_date=start_date,
             end_date=end_date,
