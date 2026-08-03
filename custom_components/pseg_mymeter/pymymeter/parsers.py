@@ -1,14 +1,88 @@
 """Pure HTML/JSON parsing helpers for pymymeter.
 
 These functions are free of I/O so they can be unit tested offline.
+
+**No BeautifulSoup.** This vendored copy replaces upstream's two bs4
+parse sites (`parse_saml_form`, `parse_service_options`) with targeted
+regex. `beautifulsoup4` is not guaranteed to be present in Home
+Assistant core, and running a DOM parse over a multi-tens-of-KB SAML
+page synchronously on the event loop is a stall risk. Every regex here
+uses possessive quantifiers (`*+`, Python 3.11+) inside tag bodies so
+there is no backtracking blowup on malformed markup, and all of them
+are linear single passes -- cheap enough to run on the event loop.
 """
 
+import html
 import re
 from typing import Any, Optional
 
-from bs4 import BeautifulSoup
-
 from .const import Service
+
+# Matches the attribute run inside a start tag, tolerating `>` inside a
+# quoted attribute value. Possessive (`*+`) to make backtracking
+# impossible: on a malformed, unterminated tag the match simply fails.
+_TAG_ATTRS = r"""(?:"[^"]*"|'[^']*'|[^>])*+"""
+
+# One `name = value` attribute pair; value may be double-quoted,
+# single-quoted or bare.
+ATTR_REGEX = re.compile(
+    r"""([^\s=/>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"""
+)
+
+# Any start tag, captured with its attribute run. Matching start tags
+# only (rather than whole elements) means a match can never swallow the
+# nested elements we are looking for.
+START_TAG_REGEX = re.compile(rf"<([a-zA-Z][\w:-]*)\b({_TAG_ATTRS})>")
+
+# Everything that looks like a tag, for text extraction.
+ANY_TAG_REGEX = re.compile(r"<!--.*?-->|</?[a-zA-Z!][^>]*+>", re.DOTALL)
+
+# A whole <form> element: its attribute run and its body. The body is
+# lazy so it stops at the first </form>; a form left unclosed (the Okta
+# page always closes it, but be forgiving) runs to end of document.
+FORM_REGEX = re.compile(
+    rf"<form\b(?P<attrs>{_TAG_ATTRS})>(?P<body>.*?)(?:</form\s*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Class token on the service switcher's list items, e.g.
+# `<li class="current setServiceTypeChartButton" data-value="4">`.
+SERVICE_BUTTON_CLASS = "setservicetypechartbutton"
+
+
+def _parse_attrs(attr_text: str) -> dict[str, str]:
+    """Parse a start tag's attribute run into a lowercased-name dict.
+
+    Values are HTML-unescaped, which is load-bearing: the live Okta
+    auto-submit page emits
+    `action="https&#x3a;&#x2f;&#x2f;mysmartenergy.nj.pseg.com&#x2f;..."`,
+    and posting the SAMLResponse to the raw entity-encoded string fails.
+    """
+    attrs: dict[str, str] = {}
+    for match in ATTR_REGEX.finditer(attr_text):
+        name = match.group(1).lower()
+        value = match.group(2)
+        if value is None:
+            value = match.group(3)
+        if value is None:
+            value = match.group(4)
+        attrs[name] = html.unescape(value or "")
+    return attrs
+
+
+def _element_text(html_text: str, start: int, tag: str) -> str:
+    """Return the collapsed text of the element opening at `start`.
+
+    `start` is the offset just past the element's start tag. The body
+    runs to the first matching close tag (the elements this is used on --
+    service switcher list items -- never nest the same tag), or to the
+    end of the document when there is no close tag.
+    """
+    close = re.compile(rf"</{re.escape(tag)}\s*>", re.IGNORECASE).search(
+        html_text, start
+    )
+    body = html_text[start : close.start()] if close else html_text[start:]
+    return " ".join(html.unescape(ANY_TAG_REGEX.sub(" ", body)).split())
 
 # Regex to find the hidden `__RequestVerificationToken` input on a
 # MyMeter page and capture its `value` attribute.
@@ -49,7 +123,7 @@ def parse_verification_token(text: str) -> str | None:
     return None
 
 
-def parse_saml_form(html: str) -> tuple[Optional[str], dict[str, str]]:
+def parse_saml_form(html_text: str) -> tuple[Optional[str], dict[str, str]]:
     """Parse an IdP auto-submit form containing a SAMLResponse.
 
     Okta (and other SAML IdPs) return an HTML page with a form that
@@ -59,16 +133,22 @@ def parse_saml_form(html: str) -> tuple[Optional[str], dict[str, str]]:
     Returns a tuple of (action_url, fields). `action_url` may be relative
     and should be resolved against the page URL. If no form containing a
     `SAMLResponse` input is found, returns (None, {}).
+
+    Attribute values are HTML-unescaped: Okta emits the ACS URL entity-
+    encoded (`https&#x3a;&#x2f;&#x2f;...`), and posting to the raw string
+    fails against the live portal.
     """
-    soup = BeautifulSoup(html, "html.parser")
-    for form in soup.find_all("form"):
+    for form_match in FORM_REGEX.finditer(html_text):
+        body = form_match.group("body")
         fields: dict[str, str] = {}
-        for input_el in form.find_all("input"):
-            name = input_el.get("name")
-            if name:
-                fields[name] = input_el.get("value", "")
+        for tag_match in START_TAG_REGEX.finditer(body):
+            if tag_match.group(1).lower() != "input":
+                continue
+            attrs = _parse_attrs(tag_match.group(2))
+            if name := attrs.get("name"):
+                fields[name] = attrs.get("value", "")
         if "SAMLResponse" in fields:
-            return form.get("action"), fields
+            return _parse_attrs(form_match.group("attrs")).get("action"), fields
 
     return None, {}
 
@@ -85,7 +165,7 @@ def extract_ajax_html(payload: dict[str, Any]) -> str:
     return "\n".join(str(result.get("Value") or "") for result in results)
 
 
-def parse_service_options(html: str) -> list[Service]:
+def parse_service_options(html_text: str) -> list[Service]:
     """Enumerate available services from dashboard/chart-widget HTML.
 
     Live-verified markup (PSEG NJ, 2026-08-03): the service switcher is a
@@ -95,22 +175,23 @@ def parse_service_options(html: str) -> list[Service]:
     carries the `current` class. The widget can appear multiple times in
     one AjaxResults envelope, so entries are de-duplicated by value.
     """
-    soup = BeautifulSoup(html, "html.parser")
     services: list[Service] = []
     seen: set[str] = set()
-    for el in soup.find_all(class_="setServiceTypeChartButton"):
-        value = el.get("data-value")
-        if value is None:
+    for tag_match in START_TAG_REGEX.finditer(html_text):
+        attrs = _parse_attrs(tag_match.group(2))
+        classes = attrs.get("class", "").split()
+        if SERVICE_BUTTON_CLASS not in {cls.lower() for cls in classes}:
             continue
-        value = str(value)
-        if value in seen:
+        value = attrs.get("data-value")
+        if value is None or value in seen:
             continue
         seen.add(value)
         services.append(
             Service(
                 service_type=value,
-                label=el.get_text(strip=True) or value,
-                active="current" in (el.get("class") or []),
+                label=_element_text(html_text, tag_match.end(), tag_match.group(1))
+                or value,
+                active="current" in classes,
             )
         )
     return services
@@ -266,3 +347,4 @@ def check_mfa_challenge_response(payload: dict[str, Any]) -> str:
         summary = payload.get("errorSummary", "Okta factor challenge failed")
         raise InvalidAuth(f"{payload.get('errorCode', 'unknown')}: {summary}")
     raise OktaAuthError(status=status)
+
