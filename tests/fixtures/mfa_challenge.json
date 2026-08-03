@@ -1,0 +1,17 @@
+{
+    "stateToken": "00FakeStateTokenFromChallenge",
+    "expiresAt": "2026-08-03T12:05:00.000Z",
+    "status": "MFA_CHALLENGE",
+    "factorResult": "CHALLENGE",
+    "challengeType": "FACTOR",
+    "_embedded": {
+        "factor": {
+            "id": "sms0000000000000fake",
+            "factorType": "sms",
+            "provider": "OKTA",
+            "profile": {
+                "phoneNumber": "+1 XXX-XXX-1234"
+            }
+        }
+    }
+}

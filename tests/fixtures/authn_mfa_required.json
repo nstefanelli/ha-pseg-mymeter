@@ -1,0 +1,67 @@
+{
+    "stateToken": "00FakeStateTokenFromAuthn",
+    "expiresAt": "2026-08-03T12:05:00.000Z",
+    "status": "MFA_REQUIRED",
+    "_embedded": {
+        "user": {
+            "id": "00u0000000000000fake",
+            "profile": {
+                "login": "user@example.com",
+                "timeZone": "America/Los_Angeles"
+            }
+        },
+        "factors": [
+            {
+                "id": "sms0000000000000fake",
+                "factorType": "sms",
+                "provider": "OKTA",
+                "vendorName": "OKTA",
+                "profile": {
+                    "phoneNumber": "+1 XXX-XXX-1234"
+                },
+                "_links": {
+                    "verify": {
+                        "href": "https://id.example.com/api/v1/authn/factors/sms0000000000000fake/verify",
+                        "hints": {
+                            "allow": ["POST"]
+                        }
+                    }
+                }
+            },
+            {
+                "id": "clf0000000000000fake",
+                "factorType": "call",
+                "provider": "OKTA",
+                "vendorName": "OKTA",
+                "profile": {
+                    "phoneNumber": "+1 XXX-XXX-1234"
+                },
+                "_links": {
+                    "verify": {
+                        "href": "https://id.example.com/api/v1/authn/factors/clf0000000000000fake/verify",
+                        "hints": {
+                            "allow": ["POST"]
+                        }
+                    }
+                }
+            },
+            {
+                "id": "emf0000000000000fake",
+                "factorType": "email",
+                "provider": "OKTA",
+                "vendorName": "OKTA",
+                "profile": {
+                    "email": "u...r@example.com"
+                },
+                "_links": {
+                    "verify": {
+                        "href": "https://id.example.com/api/v1/authn/factors/emf0000000000000fake/verify",
+                        "hints": {
+                            "allow": ["POST"]
+                        }
+                    }
+                }
+            }
+        ]
+    }
+}

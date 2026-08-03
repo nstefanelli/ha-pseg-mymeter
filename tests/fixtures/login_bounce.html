@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>MyMeter - Login</title></head>
+<body>
+    <!-- Trimmed/anonymized from a live mysmartenergy.nj.pseg.com login
+         page (what authenticated paths render once cookies expire). -->
+    <form action="/Home/Login" id="loginForm" method="post">
+        <input name="__RequestVerificationToken" type="hidden" value="CfDJ8FakeLoginToken000000" />
+        <div class="form-group">
+            <input aria-label="Login Email Address" autocomplete="username"
+                   class="form-control" data-val="true"
+                   data-val-required="The Global_Text_Email_Address field is required."
+                   id="LoginEmail" maxlength="55" name="LoginEmail"
+                   placeholder="Email Address" type="text" value="" />
+        </div>
+        <div class="form-group">
+            <input aria-label="Login Password" autocomplete="current-password"
+                   class="form-control" id="LoginPassword" name="LoginPassword"
+                   placeholder="Password" type="password" />
+        </div>
+        <button type="submit">Login</button>
+    </form>
+</body>
+</html>
