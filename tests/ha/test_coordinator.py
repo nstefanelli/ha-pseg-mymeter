@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+)
 
 from custom_components.pseg_mymeter.const import (
+    CONF_DATA_INTERVAL,
     CONF_IMPORT_COST,
     CONF_SCAN_INTERVAL_HOURS,
     CONF_SERVICES,
+    DATA_INTERVAL_DAILY,
+    DATA_INTERVAL_HOURLY,
     DOMAIN,
     SERVICE_ELECTRIC,
     SERVICE_GAS,
@@ -20,9 +29,43 @@ from custom_components.pseg_mymeter.const import (
     STATUS_SKIPPED,
 )
 from custom_components.pseg_mymeter.cookies import CookieStore
+from custom_components.pseg_mymeter.pymymeter.const import UsageInterval
+from custom_components.pseg_mymeter.state import ImportStateStore
 
 from .conftest import UNIQUE_ID, make_entry, setup_entry
 from .portal import FakePortal
+
+ELECTRIC_ID = "pseg_mymeter:electric_000000012345_consumption"
+
+
+def daily_options(**overrides) -> dict:
+    """Options pinned to the pre-0.3.0 behaviour (daily reads)."""
+    return {
+        CONF_SCAN_INTERVAL_HOURS: 12,
+        CONF_SERVICES: [SERVICE_ELECTRIC],
+        CONF_IMPORT_COST: False,
+        CONF_DATA_INTERVAL: DATA_INTERVAL_DAILY,
+        **overrides,
+    }
+
+
+async def stored_starts(hass: HomeAssistant, statistic_id: str) -> list[datetime]:
+    """UTC start of every stored point for a statistic, oldest first."""
+    await async_wait_recording_done(hass)
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utc_from_timestamp(0),
+        None,
+        {statistic_id},
+        "hour",
+        None,
+        {"sum"},
+    )
+    return [
+        dt_util.utc_from_timestamp(row["start"])
+        for row in stats.get(statistic_id, [])
+    ]
 
 STORED_COOKIE = [
     {
@@ -256,3 +299,143 @@ class TestOptionsApplication:
 
         assert entry.runtime_data is not coordinator
         assert entry.runtime_data.services == [SERVICE_ELECTRIC, SERVICE_GAS]
+
+
+class TestDataResolution:
+    """Which granularity is asked for, and what happens when it changes."""
+
+    async def test_hourly_is_the_default_and_is_what_is_requested(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+
+        assert entry.runtime_data.data_interval == DATA_INTERVAL_HOURLY
+        assert portal.last_usage_interval == UsageInterval.HOUR
+        assert entry.runtime_data.data.data_interval == DATA_INTERVAL_HOURLY
+
+    async def test_daily_option_is_honoured(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        portal.logged_in = True
+        entry = await setup_entry(
+            hass, make_entry(cookies=STORED_COOKIE, options=daily_options())
+        )
+
+        assert entry.runtime_data.data_interval == DATA_INTERVAL_DAILY
+        assert portal.last_usage_interval == UsageInterval.DAY
+
+    async def test_unchanged_resolution_rebuilds_nothing(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """Daily on 0.2.x, still daily on 0.3.0: leave it alone."""
+        portal.logged_in = True
+        entry = await setup_entry(
+            hass, make_entry(cookies=STORED_COOKIE, options=daily_options())
+        )
+
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.status == STATUS_OK
+        assert state.rebuilt_statistic_ids == []
+        assert state.reason is None
+
+    async def test_switching_to_hourly_clears_and_reimports(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """The headline behaviour, end to end through the options flow."""
+        portal.logged_in = True
+        entry = await setup_entry(
+            hass, make_entry(cookies=STORED_COOKIE, options=daily_options())
+        )
+        assert await stored_starts(hass, ELECTRIC_ID) == [
+            datetime(2025, 7, 29, 4, tzinfo=timezone.utc),
+            datetime(2025, 7, 31, 4, tzinfo=timezone.utc),
+            datetime(2025, 8, 1, 4, tzinfo=timezone.utc),
+        ]
+
+        portal.chartdata = "chartdata_electric_hourly.json"
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], daily_options(**{CONF_DATA_INTERVAL: DATA_INTERVAL_HOURLY})
+        )
+        await hass.async_block_till_done()
+
+        assert entry.runtime_data.data_interval == DATA_INTERVAL_HOURLY
+        assert portal.last_usage_interval == UsageInterval.HOUR
+
+        # The coarse points are gone, not merely appended to.
+        assert await stored_starts(hass, ELECTRIC_ID) == [
+            datetime(2025, 8, 1, hour, tzinfo=timezone.utc)
+            for hour in (4, 5, 6, 8, 9)
+        ]
+
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.status == STATUS_OK
+        assert state.rebuilt_statistic_ids == [ELECTRIC_ID]
+        assert "resolution changed to hourly" in state.reason
+        assert ELECTRIC_ID in state.reason
+
+        latest = hass.states.get("sensor.pse_g_mysmartenergy_latest_data_point")
+        assert latest.attributes["data_interval"] == DATA_INTERVAL_HOURLY
+        assert latest.attributes["electric_rebuilt_statistic_ids"] == [ELECTRIC_ID]
+        assert "resolution changed to hourly" in latest.attributes["reason"]
+
+    async def test_the_rebuild_happens_once_and_then_settles(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """A rebuild on every poll would re-fetch a year forever."""
+        portal.logged_in = True
+        entry = await setup_entry(
+            hass, make_entry(cookies=STORED_COOKIE, options=daily_options())
+        )
+        portal.chartdata = "chartdata_electric_hourly.json"
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], daily_options(**{CONF_DATA_INTERVAL: DATA_INTERVAL_HOURLY})
+        )
+        await hass.async_block_till_done()
+        await stored_starts(hass, ELECTRIC_ID)
+
+        assert (
+            await ImportStateStore(hass, UNIQUE_ID).async_load_data_interval()
+            == DATA_INTERVAL_HOURLY
+        )
+
+        # A restart must not rebuild again.
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.rebuilt_statistic_ids == []
+        assert state.reason is None
+        assert state.imported == 0
+        assert await stored_starts(hass, ELECTRIC_ID) == [
+            datetime(2025, 8, 1, hour, tzinfo=timezone.utc)
+            for hour in (4, 5, 6, 8, 9)
+        ]
+
+    async def test_monthly_gas_still_fails_soft_when_hourly_is_requested(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """The portal, not the option, decides what comes back."""
+        portal.logged_in = True
+        portal.chartdata = "chartdata_gas.json"
+        entry = await setup_entry(
+            hass,
+            make_entry(
+                cookies=STORED_COOKIE,
+                options=daily_options(
+                    **{
+                        CONF_SERVICES: [SERVICE_GAS],
+                        CONF_DATA_INTERVAL: DATA_INTERVAL_HOURLY,
+                    }
+                ),
+            ),
+        )
+
+        assert entry.state is ConfigEntryState.LOADED
+        assert portal.last_usage_interval == UsageInterval.HOUR
+        state = entry.runtime_data.data.services[SERVICE_GAS]
+        assert state.status == STATUS_SKIPPED
+        assert "monthly billing reads" in state.reason
+        assert state.rebuilt_statistic_ids == []
+        assert await stored_starts(hass, "pseg_mymeter:gas_000000012345_consumption") == []

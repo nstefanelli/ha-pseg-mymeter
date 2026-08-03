@@ -83,6 +83,10 @@ class FakePortal:
 
         self.sessions: list[FakeSession] = []
         self._last_usage_type: str | None = None
+        # Raw `UsageInterval` form value of the most recent chart
+        # configure, so a test can prove which granularity was asked for
+        # rather than inferring it from the data that came back.
+        self.last_usage_interval: str | None = None
 
     # -- session construction ----------------------------------------
 
@@ -163,7 +167,9 @@ class FakePortal:
         )
 
     def _chart_configure(self, url: str, **kwargs: Any) -> FakeResponse:
-        self._last_usage_type = (kwargs.get("data") or {}).get("UsageType")
+        form = kwargs.get("data") or {}
+        self._last_usage_type = form.get("UsageType")
+        self.last_usage_interval = form.get("UsageInterval")
         widget = load_text("service_buttons.html")
         envelope = {
             "AjaxResults": [

@@ -125,6 +125,7 @@ class PsegMyMeterSensor(CoordinatorEntity[PsegMyMeterCoordinator], SensorEntity)
         attributes: dict[str, object] = {
             "status": data.status,
             "reason": data.reason,
+            "data_interval": data.data_interval,
         }
         for service, state in data.services.items():
             attributes[f"{service}_status"] = state.status
@@ -135,4 +136,9 @@ class PsegMyMeterSensor(CoordinatorEntity[PsegMyMeterCoordinator], SensorEntity)
             attributes[f"{service}_imported_points"] = state.imported
             attributes[f"{service}_series_offered"] = state.series_names
             attributes[f"{service}_series_selected"] = state.selected_series
+            # Non-empty for exactly one poll after a resolution change:
+            # the ids that were wiped and rewritten.
+            attributes[f"{service}_rebuilt_statistic_ids"] = (
+                state.rebuilt_statistic_ids
+            )
         return attributes
