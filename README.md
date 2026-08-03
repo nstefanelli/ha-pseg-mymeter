@@ -8,10 +8,41 @@ It imports your electric and gas usage as **external statistics**, the
 same shape the built-in `opower` integration uses — the portal's data is
 one to two days delayed, so this is deliberately *not* a live sensor.
 
-> **Status: phase 1 — not yet functional.** The repository currently
-> ships the vendored portal client (fully tested) and the integration
-> scaffold. The config flow, coordinator and statistics import land in
-> phase 2. Installing it now will do nothing useful.
+> **Status: functional, not yet run against a live account.** The
+> config flow, coordinator, statistics import and diagnostic sensors are
+> all in place and covered by an offline test suite. Nothing has been
+> exercised against the real portal from inside Home Assistant yet, so
+> treat the first setup as the smoke test.
+
+## Installation
+
+1. Add this repository to HACS as a custom repository (category
+   *Integration*) and install it, or copy
+   `custom_components/pseg_mymeter/` into your `config/custom_components/`.
+2. Restart Home Assistant — a restart, not a reload: Python caches
+   imported modules.
+3. **Settings → Devices & Services → Add Integration → PSE&G
+   MySmartEnergy.** Enter your PSE&G My Account email and password, then
+   the one-time code that gets texted to you.
+4. **Settings → Devices & Services → PSE&G MySmartEnergy → Configure**
+   for the poll interval, which services to import, and whether to
+   import cost.
+
+If you mistype the code, just retype it — no new code is sent and the
+one on your phone is still valid.
+
+## What you get
+
+Two diagnostic sensors (*Last successful sync*, *Latest data point*) and
+one external statistic per meter per service:
+
+```
+pseg_mymeter:<service>_<meter>_consumption
+pseg_mymeter:<service>_<meter>_cost          # only with "import cost" on
+```
+
+Alarm on the **age** of the two sensors, not on their availability — see
+the design note below.
 
 ## Why this exists
 
@@ -69,18 +100,36 @@ Things that are easy to get wrong here, and were:
 - Polling defaults to **12 h** (configurable 1–24 h). The source data
   refreshes about daily; each poll may trigger a fresh login and
   therefore an SMS, and hammering a utility SSO account risks an Okta
-  lockout.
+  lockout. Changing the interval is applied in place — it never tears
+  the session down, so it can never cost you a text message.
+- **Availability lies for this data class.** A dead portal session
+  leaves every statistic in place and every entity "available" while the
+  data quietly stops advancing. The honest health signal is the *age* of
+  the two diagnostic sensors, e.g. alarm when *Last successful sync* is
+  older than a day or *Latest data point* is older than three.
+- **A wrong MFA code must never re-authenticate.** Re-running authn
+  sends a second SMS, which invalidates the code already on the user's
+  phone — an unwinnable loop that also walks the account towards an Okta
+  lockout. The flow reuses the in-flight challenge instead, and the test
+  suite asserts the HTTP request count to prove it.
 
 ## Layout
 
 ```
 custom_components/pseg_mymeter/
 ├── manifest.json
-├── __init__.py            # config entry lifecycle
+├── __init__.py            # config entry lifecycle, options listener
 ├── const.py
+├── config_flow.py         # user + MFA + reauth + options
+├── coordinator.py         # session handling and polling
+├── statistics_import.py   # timestamps, statistic ids, sum continuity
+├── cookies.py             # Store-backed cookie persistence
+├── sensor.py              # the two diagnostic timestamps
+├── diagnostics.py
 ├── strings.json + translations/en.json
 └── pymymeter/             # vendored portal client — see VENDORED.md
-tests/                     # offline suite, no network, no HA required
+tests/                     # library suite: offline, no HA required
+tests/ha/                  # runtime suite: offline, needs HA test deps
 ```
 
 The portal client is **vendored**, not a dependency, so there is exactly
@@ -92,13 +141,24 @@ spacing guard).
 
 ## Development
 
+Everything, including the Home Assistant runtime tests:
+
 ```bash
-uv run --no-project --python 3.13 --with pytest,aiohttp pytest -q
+uv run --no-project --python 3.13 \
+  --with pytest-homeassistant-custom-component pytest -q
 ```
 
-The suite is fully offline — every HTTP interaction is a fake session
-replaying trimmed, anonymized captures from the live portal. No Home
-Assistant install is needed to run it.
+The library suite alone, with no Home Assistant install at all (the
+`tests/ha/` package skips itself):
+
+```bash
+uv run --no-project --python 3.13 --with pytest,aiohttp,pytest-asyncio pytest -q
+```
+
+Both suites are fully offline — every HTTP interaction is a fake session
+replaying trimmed, anonymized captures from the live portal, and the
+runtime suite additionally patches `async_create_clientsession` in both
+call sites so a socket cannot be opened by accident.
 
 ## Credits
 
