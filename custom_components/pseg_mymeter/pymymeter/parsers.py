@@ -13,10 +13,13 @@ are linear single passes -- cheap enough to run on the event loop.
 """
 
 import html
+import logging
 import re
 from typing import Any, Optional
 
 from .const import Service
+
+_LOGGER = logging.getLogger(__name__)
 
 # Matches the attribute run inside a start tag, tolerating `>` inside a
 # quoted attribute value. Possessive (`*+`) to make backtracking
@@ -225,8 +228,16 @@ def select_meter_series(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
 
     Selection rule: a visible, named series whose name contains a
     meter/account number pattern, excluding Temperature and *Marker.
-    Returns None when no such series exists.
+    The first match wins. Returns None when no such series exists.
+
+    More than one match is logged at WARNING rather than resolved: on a
+    net-metered solar account the portal can offer delivered, received
+    and netted series that all carry the meter number, and taking the
+    first is a guess. A wrong guess welds the wrong quantity onto a
+    running total, which is unfixable in place -- so the alternatives
+    have to be named somewhere.
     """
+    candidates: list[dict[str, Any]] = []
     for series in payload.get("Data", {}).get("series") or []:
         name = series.get("name")
         if not name or not series.get("visible"):
@@ -234,8 +245,18 @@ def select_meter_series(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
         if name == "Temperature" or name.endswith("Marker"):
             continue
         if METER_SERIES_NAME_REGEX.search(name):
-            return series
-    return None
+            candidates.append(series)
+
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        _LOGGER.warning(
+            "%s meter series matched, taking the first: %s. If this is a "
+            "net-metered account the wrong quantity may be being imported",
+            len(candidates),
+            ", ".join(str(series.get("name")) for series in candidates),
+        )
+    return candidates[0]
 
 
 def parse_series_points(series: dict[str, Any]) -> list[tuple[int, float]]:

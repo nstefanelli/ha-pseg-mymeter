@@ -143,6 +143,61 @@ class TestUserFlow:
         assert portal.authn_calls == 0
 
 
+class TestSessionLifetime:
+    """The flow's client session must not outlive the flow.
+
+    `async_create_clientsession()` binds nothing to a config entry, so an
+    abandoned flow's session and its connector used to live until Home
+    Assistant stopped -- one per login attempt, and two for a flow that
+    hit an expired challenge.
+    """
+
+    async def test_a_completed_flow_releases_its_session(
+        self, hass: HomeAssistant, portal: FakePortal, offline
+    ) -> None:
+        _, flow_session = offline
+        result = await start_user_flow(hass)
+        # Still mid-flow: the session is what the MFA step verifies with.
+        assert flow_session.detach_calls == 0
+
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"code": VALID_PASSCODE}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert flow_session.detach_calls == 1
+
+    async def test_an_abandoned_flow_releases_its_session(
+        self, hass: HomeAssistant, portal: FakePortal, offline
+    ) -> None:
+        """Walking away from the code dialog is the common case."""
+        _, flow_session = offline
+        result = await start_user_flow(hass)
+        hass.config_entries.flow.async_abort(result["flow_id"])
+        await hass.async_block_till_done()
+        assert flow_session.detach_calls == 1
+
+    async def test_restarting_authn_releases_the_first_session(
+        self, hass: HomeAssistant, portal: FakePortal, offline
+    ) -> None:
+        """An expired challenge builds a second client in one flow."""
+        _, flow_session = offline
+        result = await start_user_flow(hass)
+        portal.verify_error = ERROR_INVALID_TOKEN
+
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"code": VALID_PASSCODE}
+        )
+        assert result["errors"] == {"base": "code_expired"}
+        assert flow_session.detach_calls == 1
+
+        portal.verify_error = None
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"code": VALID_PASSCODE}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert flow_session.detach_calls == 2
+
+
 class TestMfaStep:
     """The three MFA failure modes, and what each is allowed to cost."""
 

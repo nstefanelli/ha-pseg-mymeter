@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -41,7 +43,7 @@ from custom_components.pseg_mymeter.pymymeter.const import UsageInterval
 from custom_components.pseg_mymeter.state import ImportStateStore
 
 from .conftest import UNIQUE_ID, make_entry, setup_entry
-from .portal import FakePortal
+from .portal import FakePortal, load_json
 
 ELECTRIC_ID = "pseg_mymeter:electric_000000012345_consumption"
 
@@ -453,6 +455,64 @@ class TestOptionsApplication:
 
         assert entry.runtime_data is not coordinator
         assert entry.runtime_data.services == [SERVICE_ELECTRIC, SERVICE_GAS]
+
+
+class TestSeriesLogging:
+    """Series names carry the meter number, so INFO on change only."""
+
+    async def test_the_offered_series_are_logged_once_then_demoted(
+        self, hass: HomeAssistant, portal: FakePortal, caplog
+    ) -> None:
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+
+        assert "series offered by the portal" in caplog.text
+        assert any(
+            record.levelno == logging.INFO
+            and "series offered by the portal" in record.message
+            for record in caplog.records
+        )
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            await entry.runtime_data.async_refresh()
+            await hass.async_block_till_done()
+
+        offered = [
+            record
+            for record in caplog.records
+            if "series offered by the portal" in record.message
+        ]
+        assert offered
+        assert all(record.levelno == logging.DEBUG for record in offered)
+        # Still recorded, and still on the sensor: the demotion is about
+        # the log, not about losing the evidence.
+        assert entry.runtime_data.data.services[SERVICE_ELECTRIC].series_names
+
+    async def test_a_changed_series_set_is_logged_at_info_again(
+        self, hass: HomeAssistant, portal: FakePortal, caplog
+    ) -> None:
+        """The change is the event worth seeing."""
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+
+        caplog.clear()
+        payload = load_json("chartdata_electric.json")
+        payload["Data"]["series"] = [
+            series
+            for series in payload["Data"]["series"]
+            if series.get("name") != "Temperature"
+        ]
+        portal.chartdata_body = json.dumps(payload)
+        with caplog.at_level(logging.DEBUG):
+            await entry.runtime_data.async_refresh()
+            await hass.async_block_till_done()
+
+        assert any(
+            record.levelno == logging.INFO
+            and "series offered by the portal" in record.message
+            for record in caplog.records
+        )
 
 
 class TestHealthSignals:

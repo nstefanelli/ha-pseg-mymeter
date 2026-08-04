@@ -19,6 +19,7 @@ from pymymeter.exceptions import (
     MfaInvalidPasscode,
     MfaRequired,
     OktaAuthError,
+    SamlError,
 )
 from pymymeter.parsers import (
     check_mfa_challenge_response,
@@ -209,6 +210,42 @@ class TestCompleteMfa:
         auth = make_auth()
         with pytest.raises(InvalidAuth):
             run(auth.async_complete_mfa(FakeSession(), HOST, "123456"))
+
+
+class TestSamlErrorRedaction:
+    """An Okta sessionToken must never reach a log line."""
+
+    def test_the_session_token_is_stripped_from_the_error(self):
+        """`response.url` carries the token when Okta does not redirect.
+
+        The SSO URL is `<app_url>?sessionToken=<live credential>`. When
+        Okta answers it directly instead of redirecting, `response.url`
+        is still that URL -- and it went verbatim into a `SamlError`
+        that consumers log at WARNING/ERROR and users paste into bug
+        reports. The token mints a portal session on its own.
+        """
+        session = FakeSession()
+        session.route(
+            "POST",
+            "/api/v1/authn",
+            FakeResponse(json_data=load_json("mfa_verify_success.json")),
+        )
+        session.route("GET", "/Saml/okta-prod/SignIn", FakeResponse(url=APP_URL))
+        session.route(
+            "GET",
+            "/sso/saml",
+            lambda url, **kwargs: FakeResponse(url=url, text="<html>no form</html>"),
+        )
+
+        auth = make_auth()
+        with pytest.raises(SamlError) as excinfo:
+            run(auth.async_login(session, HOST, "user@example.com", "pw"))
+
+        message = str(excinfo.value)
+        assert "sessionToken" not in message
+        assert "20111FakeSessionToken" not in message
+        # ...while still naming the page, which is the diagnostic value.
+        assert APP_URL in message
 
 
 class TestLoginRaisesMfaRequired:

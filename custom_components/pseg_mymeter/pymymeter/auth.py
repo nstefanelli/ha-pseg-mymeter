@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from urllib.parse import urljoin
 
 import aiohttp
+from yarl import URL
 
 from .exceptions import (
     AccountLockedOut,
@@ -304,9 +305,15 @@ class OktaSamlAuth:
 
         action, fields = parse_saml_form(html)
         if not action or "SAMLResponse" not in fields:
+            # STRIP THE QUERY. When Okta answers the SSO URL without
+            # redirecting, `response.url` is still the URL that was
+            # requested -- which carries `?sessionToken=...`, a live
+            # credential that mints a portal session. This string goes
+            # into an exception that consumers log at WARNING/ERROR and
+            # that ends up pasted into bug reports.
             raise SamlError(
                 "No SAMLResponse auto-submit form returned by Okta "
-                f"(page: {page_url})"
+                f"(page: {URL(page_url).with_query(None)})"
             )
 
         # POST the SAMLResponse (and RelayState) to MyMeter's ACS URL.

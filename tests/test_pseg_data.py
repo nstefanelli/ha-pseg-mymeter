@@ -6,6 +6,7 @@ mysmartenergy.nj.pseg.com session (2026-08-03).
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -109,6 +110,36 @@ class TestSelectMeterSeries:
     def test_empty_payload(self):
         assert select_meter_series({}) is None
         assert select_meter_series({"Data": {"series": []}}) is None
+
+    def test_multiple_matches_warn_and_name_the_alternatives(self, caplog):
+        """A net-metered account is how this goes silently wrong.
+
+        Delivered / received / netted series all carry the meter number.
+        Taking the first is a guess, and a wrong guess welds the wrong
+        quantity onto a running total -- unfixable in place. So the ones
+        not taken have to be named somewhere.
+        """
+        payload = load_json("chartdata_electric.json")
+        meter_series = next(
+            s
+            for s in payload["Data"]["series"]
+            if str(s.get("name") or "").startswith("Meter")
+        )
+        received = dict(meter_series)
+        received["name"] = "Meter #000000012345 (Received)"
+        payload["Data"]["series"].append(received)
+
+        with caplog.at_level(logging.WARNING):
+            chosen = select_meter_series(payload)
+
+        assert chosen["name"] == "Meter #000000012345 (Residential Service (RS))"
+        assert "2 meter series matched" in caplog.text
+        assert "Meter #000000012345 (Received)" in caplog.text
+
+    def test_a_single_match_is_silent(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            select_meter_series(load_json("chartdata_electric.json"))
+        assert "meter series matched" not in caplog.text
 
 
 class TestParseSeriesPoints:

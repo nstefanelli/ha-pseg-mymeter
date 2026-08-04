@@ -242,6 +242,9 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         self._cookie_store = CookieStore(hass, account_key)
         self._state_store = ImportStateStore(hass, account_key)
         self._last_successful_sync: datetime | None = None
+        # Last offered series set per service, so the (meter-number
+        # bearing) list is logged at INFO on change and DEBUG otherwise.
+        self._logged_series: dict[str, list[str]] = {}
 
         @callback
         def _keep_polling() -> None:
@@ -550,16 +553,27 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
     def _record_series(self, state: ServiceState) -> None:
         """Record and log the series the portal offered for this service.
 
-        Logged every poll on purpose: a net-metered solar account can
-        expose delivered/received/netted series, and if the selection
-        rule ever picks the wrong one the only evidence is this list.
+        A net-metered solar account can expose delivered/received/netted
+        series, and if the selection rule ever picks the wrong one this
+        list is the only evidence -- so it is always recorded, and it is
+        always on the diagnostic sensors.
+
+        It is logged at INFO only when the offered set *changes*, which
+        is the event worth seeing. Series names carry the meter number,
+        so logging them at INFO on every poll wrote an account
+        identifier into the log twice a day forever for no new
+        information.
         """
         state.series_names = list(self._meter.last_series_names)
         state.selected_series = self._meter.last_selected_series
-        if state.series_names:
-            _LOGGER.info(
-                "%s series offered by the portal: %s (selected: %s)",
-                state.service,
-                ", ".join(state.series_names),
-                state.selected_series or "none",
-            )
+        if not state.series_names:
+            return
+        changed = self._logged_series.get(state.service) != state.series_names
+        self._logged_series[state.service] = list(state.series_names)
+        _LOGGER.log(
+            logging.INFO if changed else logging.DEBUG,
+            "%s series offered by the portal: %s (selected: %s)",
+            state.service,
+            ", ".join(state.series_names),
+            state.selected_series or "none",
+        )

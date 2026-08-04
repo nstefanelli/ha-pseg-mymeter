@@ -79,6 +79,12 @@ class FakeSession:
         self.routes: list[tuple[str, str, Any]] = []
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.cookie_jar = cookie_jar if cookie_jar is not None else FakeCookieJar()
+        # Counted so a test can prove the config flow does not leak a
+        # session per login attempt.
+        self.detach_calls = 0
+
+    def detach(self) -> None:
+        self.detach_calls += 1
 
     def route(
         self,

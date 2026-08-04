@@ -125,10 +125,29 @@ class PsegMyMeterConfigFlow(ConfigFlow, domain=DOMAIN):
 
     # -- helpers ------------------------------------------------------
 
+    def _release_session(self) -> None:
+        """Detach the current flow session, if there is one.
+
+        `async_create_clientsession()` with `auto_cleanup=True` (the
+        default) registers a shutdown listener and nothing else -- the
+        session is not bound to a config entry, so an abandoned flow's
+        session and its connector live until Home Assistant stops. Every
+        login attempt built one, and `_async_restart_mfa()` builds a
+        second within the same flow. Detaching is what HA's own cleanup
+        listener does; doing it at each terminal point just does it
+        sooner.
+        """
+        if self._session is not None:
+            self._session.detach()
+            self._session = None
+
     def _build_client(self) -> MyMeter:
         """Create a throwaway private-jar client for this flow attempt."""
+        self._release_session()
         self._session = async_create_clientsession(
-            self.hass, cookie_jar=aiohttp.CookieJar(quote_cookie=False)
+            self.hass,
+            cookie_jar=aiohttp.CookieJar(quote_cookie=False),
+            auto_cleanup=False,
         )
         self._auth = OktaSamlAuth(okta_host=OKTA_HOST, saml_signin_path=SAML_SIGNIN_PATH)
         self._meter = MyMeter(
@@ -342,6 +361,16 @@ class PsegMyMeterConfigFlow(ConfigFlow, domain=DOMAIN):
         self._password = user_input[CONF_PASSWORD]
         await self._async_claim_unique_id()
         return await self._async_authenticate("reauth_confirm")
+
+    @callback
+    def async_remove(self) -> None:
+        """Release the flow's client session however the flow ended.
+
+        Home Assistant calls this on completion, on abort and when the
+        user simply walks away from the dialog, which is the only hook
+        that covers all three.
+        """
+        self._release_session()
 
     @staticmethod
     @callback
