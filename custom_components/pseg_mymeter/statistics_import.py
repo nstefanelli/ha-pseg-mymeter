@@ -133,17 +133,24 @@ def portal_time_to_utc(portal_time: datetime) -> datetime:
     the real signal: strip the tzinfo, floor to the hour (statistics rows
     must be hour-aligned), attach Home Assistant's own zone, and convert.
 
-    Two local-time edge cases are handled rather than left to blow up or
-    silently skew:
+    Both DST edge cases are handled rather than left to blow up, and both
+    lose a little data. Measured, not theorised; roughly 1 kWh a year, so
+    the conversion is deliberately NOT redesigned around them.
 
-    - **Nonexistent** local times (the spring-forward gap). `ZoneInfo`
-      resolves these using the pre-transition offset, which lands on a
-      different wall clock than the one asked for. The normalized instant
-      is used and the substitution is logged.
-    - **Ambiguous** local times (the fall-back repeat). The portal sends
-      the same encoding for both occurrences, so they are
-      indistinguishable; `fold=0` (the first, still-DST occurrence) is
-      chosen deterministically.
+    - **Nonexistent** local times, the spring-forward gap. `ZoneInfo`
+      resolves 02:00 using the pre-transition offset, which lands on
+      03:00 -- the same instant as the real 03:00 read. The substitution
+      is logged here, and `to_hourly_points` then drops one of the two
+      colliding reads. This is where the loss happens: 24 portal reads on
+      the spring-forward day become 23 points.
+    - **Ambiguous** local times, the fall-back repeat. 01:00 happens
+      twice and the portal sends the same encoding for both, so the
+      second occurrence is unrepresentable. No `fold` is set anywhere,
+      which means the default `fold=0` applies and the first (still-DST)
+      occurrence always wins -- deterministic, but by inheritance rather
+      than by choice. The consequence is a **hole**: the 01:00 EST bucket
+      gets no data at all, and if the portal does send both reads they
+      collide and one is dropped.
     """
     wall = portal_time.replace(tzinfo=None, minute=0, second=0, microsecond=0)
     zone = dt_util.DEFAULT_TIME_ZONE
@@ -182,14 +189,28 @@ def portal_time_to_utc(portal_time: datetime) -> datetime:
 def to_hourly_points(reads: Iterable[Any], value_attr: str) -> list[tuple[datetime, float]]:
     """Convert reads to sorted, de-duplicated (utc_start, value) points.
 
-    De-duplication keeps the last value for a given hour. That only
-    happens when two portal points collapse onto one local hour (the DST
-    fall-back repeat), and emitting both would make the recorder's
-    upsert order decide the sum.
+    De-duplication keeps the last value for a given hour, because
+    emitting both would make the recorder's upsert order decide the sum.
+
+    A collapse is real data loss and is logged at WARNING. Measured, the
+    case that actually fires is the **spring-forward** gap, not the
+    fall-back repeat: the nonexistent 02:00 normalises onto 03:00 and
+    collides with the real 03:00 read, so 24 portal reads become 23
+    points. (Fall-back loses data the other way, as a hole rather than a
+    collision -- see `portal_time_to_utc`.) About 1 kWh a year either
+    way, which is why nothing more elaborate is done about it.
     """
     collapsed: dict[datetime, float] = {}
     for read in reads:
         start = portal_time_to_utc(read.start_time)
+        if start in collapsed:
+            _LOGGER.warning(
+                "Two reads collapsed onto %s (DST transition or a duplicate "
+                "portal read); keeping the later value %s and dropping %s",
+                start,
+                getattr(read, value_attr),
+                collapsed[start],
+            )
         collapsed[start] = float(getattr(read, value_attr))
     return sorted(collapsed.items())
 

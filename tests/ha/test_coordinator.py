@@ -39,8 +39,9 @@ from custom_components.pseg_mymeter.const import (
 )
 from custom_components.pseg_mymeter.cookies import CookieStore
 from custom_components.pseg_mymeter.pymymeter import MyMeter
-from custom_components.pseg_mymeter.pymymeter.const import UsageInterval
+from custom_components.pseg_mymeter.pymymeter.const import UsageInterval, UsageRead
 from custom_components.pseg_mymeter.state import ImportStateStore
+from custom_components.pseg_mymeter.statistics_import import async_import_service
 
 from .conftest import UNIQUE_ID, make_entry, setup_entry
 from .portal import FakePortal, load_json
@@ -754,6 +755,58 @@ class TestDataResolution:
         assert state.status == STATUS_OK
         assert state.rebuilt_statistic_ids == []
         assert state.reason is None
+
+    async def test_an_upgrade_from_0_2_x_rebuilds(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """No stored resolution record means 0.2.x, which was daily.
+
+        This is the exact path that rebuilt 17,522 points on the live
+        instance, and it was untested: mutating `LEGACY_DATA_INTERVAL`
+        from daily to hourly left the whole suite passing. With the
+        mutant, `previous` equals the hourly default, no change is
+        detected, and a year of daily points silently acquires hourly
+        ones welded onto the end of it.
+        """
+        portal.logged_in = True
+        # What 0.2.x left behind: daily statistics and no record of it.
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter="000000012345",
+            usage_reads=[
+                UsageRead(
+                    start_time=datetime(2025, 7, day, tzinfo=timezone.utc),
+                    end_time=datetime(2025, 7, day + 1, tzinfo=timezone.utc),
+                    consumption=30.0,
+                    unit_of_measurement="kWh",
+                )
+                for day in (20, 21, 22)
+            ],
+            cost_reads=None,
+        )
+        await async_wait_recording_done(hass)
+        assert (
+            await ImportStateStore(hass, UNIQUE_ID).async_load_data_interval() is None
+        )
+
+        # 0.3.0 starts up with its hourly default and no options set.
+        portal.chartdata = "chartdata_electric_hourly.json"
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+
+        assert entry.runtime_data.data_interval == DATA_INTERVAL_HOURLY
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.rebuilt_statistic_ids == [ELECTRIC_ID]
+        assert "resolution changed to hourly" in state.reason
+        # The daily points are gone, not layered under the hourly ones.
+        assert await stored_starts(hass, ELECTRIC_ID) == [
+            datetime(2025, 8, 1, hour, tzinfo=timezone.utc)
+            for hour in (4, 5, 6, 8, 9)
+        ]
+        assert (
+            await ImportStateStore(hass, UNIQUE_ID).async_load_data_interval()
+            == DATA_INTERVAL_HOURLY
+        )
 
     async def test_switching_to_hourly_clears_and_reimports(
         self, hass: HomeAssistant, portal: FakePortal

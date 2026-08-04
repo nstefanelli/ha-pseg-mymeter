@@ -9,12 +9,15 @@ re-import, and the soft refusal of monthly-only data.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from unittest.mock import patch
 
 import pytest
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import (
+    get_metadata,
     statistics_during_period,
     valid_statistic_id,
 )
@@ -159,12 +162,26 @@ class TestTimestampConversion:
         assert june.hour == 4
         assert december.hour == 5
 
-    def test_result_is_aware_and_hour_aligned(self, hass: HomeAssistant) -> None:
-        result = portal_time_to_utc(
-            portal_dt(2025, 6, 1).replace(minute=37, second=12, microsecond=5)
-        )
+    def test_the_wall_clock_is_floored_before_the_zone_is_applied(
+        self, hass: HomeAssistant, caplog
+    ) -> None:
+        """The *primary* floor, which the old assertion did not reach.
+
+        Checking only `minute == 0` was satisfied by the secondary
+        sub-hour-offset floor further down, so removing the wall-clock
+        flooring left the test passing. That fallback logs a warning, and
+        it is the absence of that warning which proves the primary floor
+        did the work.
+        """
+        with caplog.at_level(logging.WARNING):
+            result = portal_time_to_utc(
+                portal_dt(2025, 6, 1, 5).replace(minute=37, second=12, microsecond=5)
+            )
+
+        # 05:00 local (EDT) is 09:00 UTC, minutes and seconds gone.
+        assert result == datetime(2025, 6, 1, 9, tzinfo=timezone.utc)
         assert result.tzinfo is not None
-        assert (result.minute, result.second, result.microsecond) == (0, 0, 0)
+        assert "sub-hour offset" not in caplog.text
 
     def test_ambiguous_local_time_resolves_deterministically(
         self, hass: HomeAssistant
@@ -195,6 +212,46 @@ class TestTimestampConversion:
         assert len(points) == 3 - 1
         assert points[0][1] == 12.0
         assert points == sorted(points)
+
+    def test_spring_forward_loses_one_read_to_a_collision(
+        self, hass: HomeAssistant, caplog
+    ) -> None:
+        """The measured DST behaviour, which the docstrings had backwards.
+
+        02:00 does not exist on 9 March 2025 in New Jersey. `ZoneInfo`
+        resolves it with the pre-transition offset, landing it on 03:00
+        EDT -- the same instant as the real 03:00 read -- and the dedup
+        then drops one. 24 portal reads become 23 points, and it is the
+        *spring-forward* gap that causes it, not the fall-back repeat.
+        """
+        reads = [hourly(hour, 1.0, day=9, month=3) for hour in range(24)]
+        with caplog.at_level(logging.WARNING):
+            points = to_hourly_points(reads, "consumption")
+
+        assert len(points) == 23
+        assert "collapsed onto" in caplog.text
+        assert "does not exist" in caplog.text
+        # No two points share a bucket, and none is off the hour.
+        starts = [start for start, _ in points]
+        assert len(set(starts)) == len(starts)
+        assert all(start.minute == 0 for start in starts)
+
+    def test_fall_back_leaves_a_hole_rather_than_a_collision(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The repeated hour is unrepresentable, so its bucket stays empty.
+
+        The portal encodes both occurrences of 01:00 identically, and no
+        `fold` is ever set, so the first (still-DST) one always wins.
+        01:00 EDT is 05:00 UTC; 01:00 EST is 06:00 UTC and gets nothing.
+        """
+        reads = [hourly(hour, 1.0, day=2, month=11) for hour in range(24)]
+        starts = [start for start, _ in to_hourly_points(reads, "consumption")]
+
+        assert datetime(2025, 11, 2, 5, tzinfo=timezone.utc) in starts
+        assert datetime(2025, 11, 2, 6, tzinfo=timezone.utc) not in starts
+        # Nothing collided, so all 24 reads survive as 24 points.
+        assert len(starts) == 24
 
 
 class TestImport:
@@ -264,6 +321,48 @@ class TestImport:
         )
         assert outcome.imported == 0
         assert outcome.latest == datetime(2025, 6, 2, 4, tzinfo=timezone.utc)
+
+    async def test_cost_metadata_carries_no_unit_and_no_unit_class(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Dollars are not a convertible unit (the opower cost shape).
+
+        Untested until now: giving cost `unit_class="energy"` and kWh
+        left the whole suite passing, while the recorder would then offer
+        to convert a dollar series into Wh and the Energy dashboard would
+        treat it as consumption.
+        """
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0)],
+            cost_reads=[
+                CostRead(
+                    start_time=portal_dt(2025, 6, day),
+                    end_time=portal_dt(2025, 6, day + 1),
+                    provided_cost=3.5,
+                )
+                for day in (1, 2)
+            ],
+        )
+        await async_wait_recording_done(hass)
+
+        metadata = await get_instance(hass).async_add_executor_job(
+            partial(
+                get_metadata, hass, statistic_ids={ELECTRIC_ID, ELECTRIC_COST_ID}
+            )
+        )
+
+        cost = metadata[ELECTRIC_COST_ID][1]
+        assert cost["unit_class"] is None
+        assert cost["unit_of_measurement"] is None
+        assert cost["has_sum"] is True
+
+        # ...while consumption keeps the unit that makes it convertible.
+        consumption = metadata[ELECTRIC_ID][1]
+        assert consumption["unit_class"] == "energy"
+        assert consumption["unit_of_measurement"] == "kWh"
 
     async def test_cost_series_is_separate(self, hass: HomeAssistant) -> None:
         cost_reads = [
