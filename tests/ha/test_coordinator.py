@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
@@ -25,6 +26,8 @@ from custom_components.pseg_mymeter.const import (
     DOMAIN,
     SERVICE_ELECTRIC,
     SERVICE_GAS,
+    STATUS_ERROR,
+    STATUS_NO_DATA,
     STATUS_OK,
     STATUS_SKIPPED,
 )
@@ -299,6 +302,105 @@ class TestOptionsApplication:
 
         assert entry.runtime_data is not coordinator
         assert entry.runtime_data.services == [SERVICE_ELECTRIC, SERVICE_GAS]
+
+
+class TestHealthSignals:
+    """The signals an alarm hangs off must be able to alarm.
+
+    Availability lies for this data class: a broken pipeline leaves every
+    statistic in place, every entity available and the entry LOADED. The
+    only usable signals are the *age* of the two timestamps and the
+    status state, so none of them may look healthy when they are not, and
+    none of them may go blank (a blank state has no age).
+    """
+
+    async def test_a_broken_payload_does_not_advance_the_sync_timestamp(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+        coordinator = entry.runtime_data
+        first_sync = coordinator.data.last_successful_sync
+        assert first_sync is not None
+
+        portal.chartdata_body = "<html>not a chart</html>"
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        assert coordinator.data.services[SERVICE_ELECTRIC].status == STATUS_ERROR
+        # The poll did not raise, so nothing else marks this broken.
+        assert coordinator.last_update_success is True
+        assert coordinator.data.last_successful_sync == first_sync
+
+    async def test_latest_data_point_is_sticky_across_a_broken_poll(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """`unknown` has no age, so an age alarm on it can never fire."""
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+        coordinator = entry.runtime_data
+        first_point = coordinator.data.latest_data_point
+        assert first_point is not None
+
+        portal.chartdata_body = "<html>not a chart</html>"
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        assert coordinator.data.services[SERVICE_ELECTRIC].latest_data_point is None
+        assert coordinator.data.latest_data_point == first_point
+        latest = hass.states.get("sensor.pse_g_mysmartenergy_latest_data_point")
+        assert latest.state != STATE_UNKNOWN
+
+    async def test_status_is_a_state_not_only_an_attribute(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """An attribute is not alarmable and is not kept in history."""
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+        coordinator = entry.runtime_data
+
+        status = hass.states.get("sensor.pse_g_mysmartenergy_status")
+        assert status is not None
+        assert status.state == STATUS_OK
+        assert status.attributes["device_class"] == SensorDeviceClass.ENUM
+        assert set(status.attributes["options"]) == {
+            STATUS_OK,
+            STATUS_NO_DATA,
+            STATUS_SKIPPED,
+            STATUS_ERROR,
+        }
+
+        portal.chartdata_body = "<html>not a chart</html>"
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        assert hass.states.get("sensor.pse_g_mysmartenergy_status").state == (
+            STATUS_ERROR
+        )
+
+    async def test_a_skipped_service_still_counts_as_no_sync(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """Monthly-only gas imports nothing, so nothing synced."""
+        portal.logged_in = True
+        portal.chartdata = "chartdata_gas.json"
+        entry = await setup_entry(
+            hass,
+            make_entry(
+                cookies=STORED_COOKIE,
+                options={
+                    CONF_SCAN_INTERVAL_HOURS: 12,
+                    CONF_SERVICES: [SERVICE_GAS],
+                    CONF_IMPORT_COST: False,
+                },
+            ),
+        )
+
+        assert entry.runtime_data.data.services[SERVICE_GAS].status == STATUS_SKIPPED
+        assert entry.runtime_data.data.last_successful_sync is None
+        assert hass.states.get("sensor.pse_g_mysmartenergy_status").state == (
+            STATUS_SKIPPED
+        )
 
 
 class TestDataResolution:

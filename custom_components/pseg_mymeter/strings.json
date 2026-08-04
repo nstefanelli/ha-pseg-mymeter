@@ -90,6 +90,15 @@
       },
       "latest_data_point": {
         "name": "Latest data point"
+      },
+      "status": {
+        "name": "Status",
+        "state": {
+          "ok": "OK",
+          "no_data": "No data",
+          "skipped": "Skipped",
+          "error": "Error"
+        }
       }
     }
   }

@@ -22,6 +22,7 @@ from typing import Any
 
 import aiohttp
 
+from homeassistant.components.recorder import get_instance
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -128,16 +129,27 @@ class PsegData:
     last_successful_sync: datetime | None = None
     services: dict[str, ServiceState] = field(default_factory=dict)
     data_interval: str = DEFAULT_DATA_INTERVAL
+    # Carried over from the previous poll so `latest_data_point` cannot
+    # go blank. See the property.
+    previous_latest_data_point: datetime | None = None
 
     @property
     def latest_data_point(self) -> datetime | None:
-        """Newest imported data point across all services."""
+        """Newest imported data point across all services.
+
+        **Sticky.** A poll where every service came back empty -- a
+        broken ChartData payload, a portal outage -- falls back to the
+        last value that was known rather than reporting `None`. The
+        recommended alarm on this entity is the *age* of the timestamp,
+        and an entity that goes `unknown` the moment the pipeline breaks
+        is an alarm that can never fire: `unknown` has no age.
+        """
         points = [
             state.latest_data_point
             for state in self.services.values()
             if state.latest_data_point
         ]
-        return max(points) if points else None
+        return max(points) if points else self.previous_latest_data_point
 
     @property
     def status(self) -> str:
@@ -356,6 +368,9 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         data = PsegData(
             last_successful_sync=self._last_successful_sync,
             data_interval=self.data_interval,
+            previous_latest_data_point=(
+                self.data.latest_data_point if self.data else None
+            ),
         )
         for service in self.services:
             data.services[service] = await self._async_poll_service(service)
@@ -367,10 +382,23 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
             # service that was skipped (monthly-only gas) had nothing
             # stored to rebuild in the first place, so it does not hold
             # the flag open forever.
+            #
+            # And it is cleared only once the rows are actually DURABLE.
+            # `async_add_external_statistics` merely queues; a rebuild
+            # writes ~17k rows, and recording "the statistics are hourly
+            # now" while they are still in the queue means a kill in that
+            # window leaves a truncated series that never rebuilds again.
+            await get_instance(self.hass).async_block_till_done()
             self._pending_rebuild = False
             await self._state_store.async_save_data_interval(self.data_interval)
 
-        self._last_successful_sync = dt_util.utcnow()
+        if any(state.status == STATUS_OK for state in data.services.values()):
+            # Only a poll that actually got data from at least one
+            # service counts as a successful sync. Advancing this on a
+            # poll where every service errored would make the age of this
+            # timestamp -- the recommended staleness alarm -- permanently
+            # unable to fire.
+            self._last_successful_sync = dt_util.utcnow()
         data.last_successful_sync = self._last_successful_sync
         await self.async_save_cookies()
         return data

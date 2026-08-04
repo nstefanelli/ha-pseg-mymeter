@@ -80,6 +80,10 @@ class FakePortal:
         # Lets a test inject a specific Okta failure body.
         self.verify_error: dict[str, Any] | None = None
         self.authn_response: dict[str, Any] | None = None
+        # Raw body to serve from /Dashboard/ChartData instead of a
+        # fixture, for the malformed-payload paths (not JSON at all, or
+        # valid JSON that is not an object).
+        self.chartdata_body: str | None = None
 
         self.sessions: list[FakeSession] = []
         self._last_usage_type: str | None = None
@@ -180,6 +184,8 @@ class FakePortal:
         return FakeResponse(text=json.dumps(envelope))
 
     def _chart_data(self, url: str, **kwargs: Any) -> FakeResponse:
+        if self.chartdata_body is not None:
+            return FakeResponse(text=self.chartdata_body)
         if self._last_usage_type == UsageType.COST:
             if self.cost_chartdata is None:
                 return FakeResponse(text=json.dumps({"Data": {"series": []}}))

@@ -13,7 +13,14 @@ statistics. They exist for two reasons, both load-bearing:
    in place and every entity "available" while the data quietly stops
    advancing. The thing to alarm on is the *age* of these timestamps,
    not their availability -- e.g. `last successful sync` older than a day
-   or `latest data point` older than three.
+   or `latest data point` older than three. Both timestamps are written
+   so that those alarms can actually fire: the sync timestamp only
+   advances on a poll that got data, and the data-point timestamp is
+   sticky rather than going `unknown` (an `unknown` state has no age).
+
+The third entity carries the pipeline's overall status as its *state*
+rather than as an attribute, because an attribute cannot be alarmed on
+directly and does not appear in history.
 
 The skip reasons (monthly-only gas, empty lag window) ride along as
 attributes so the user can tell "not working" from "working, and the
@@ -37,17 +44,27 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, PORTAL_HOSTNAME
+from .const import (
+    DOMAIN,
+    PORTAL_HOSTNAME,
+    STATUS_ERROR,
+    STATUS_NO_DATA,
+    STATUS_OK,
+    STATUS_SKIPPED,
+)
 from .coordinator import PsegData, PsegMyMeterConfigEntry, PsegMyMeterCoordinator
 
 PARALLEL_UPDATES = 0
+
+# Worst-first, matching `PsegData.status`.
+STATUS_OPTIONS: list[str] = [STATUS_OK, STATUS_NO_DATA, STATUS_SKIPPED, STATUS_ERROR]
 
 
 @dataclass(frozen=True, kw_only=True)
 class PsegSensorDescription(SensorEntityDescription):
     """Describes a PSE&G diagnostic sensor."""
 
-    value_fn: Callable[[PsegData], datetime | None]
+    value_fn: Callable[[PsegData], datetime | str | None]
 
 
 SENSORS: tuple[PsegSensorDescription, ...] = (
@@ -65,6 +82,18 @@ SENSORS: tuple[PsegSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda data: data.latest_data_point,
     ),
+    PsegSensorDescription(
+        key="status",
+        translation_key="status",
+        device_class=SensorDeviceClass.ENUM,
+        options=STATUS_OPTIONS,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        # The overall status as a STATE, not an attribute: an attribute
+        # cannot be the trigger of a state automation without templating
+        # and is not kept in history, so a pipeline that has been in
+        # `error` for a day leaves no trace anyone can alarm on.
+        value_fn=lambda data: data.status,
+    ),
 )
 
 
@@ -81,7 +110,7 @@ async def async_setup_entry(
 
 
 class PsegMyMeterSensor(CoordinatorEntity[PsegMyMeterCoordinator], SensorEntity):
-    """A timestamp reporting on the health of the statistics import."""
+    """One reading on the health of the statistics import."""
 
     _attr_has_entity_name = True
     entity_description: PsegSensorDescription
@@ -105,8 +134,8 @@ class PsegMyMeterSensor(CoordinatorEntity[PsegMyMeterCoordinator], SensorEntity)
         )
 
     @property
-    def native_value(self) -> datetime | None:
-        """Return the timestamp this sensor reports."""
+    def native_value(self) -> datetime | str | None:
+        """Return the value this sensor reports."""
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
