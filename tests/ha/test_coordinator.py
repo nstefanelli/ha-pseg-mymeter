@@ -457,6 +457,109 @@ class TestOptionsApplication:
         assert entry.runtime_data.services == [SERVICE_ELECTRIC, SERVICE_GAS]
 
 
+def window_span_days(portal: FakePortal, index: int = -1) -> int:
+    """Width in days of the nth chart window the portal was sent."""
+    start, end = portal.chart_windows[index]
+    return (
+        datetime.strptime(end, "%Y-%m-%d") - datetime.strptime(start, "%Y-%m-%d")
+    ).days
+
+
+class TestQueryWindow:
+    """How much history each poll asks the portal for.
+
+    Untested until now, and invisible when wrong: an always-incremental
+    window silently truncates the first import to a fortnight, and an
+    always-full window re-fetches a year of hourly reads on every poll
+    to write zero rows. Both leave every other assertion in this suite
+    passing.
+    """
+
+    async def test_the_first_poll_asks_for_a_year_and_the_next_for_a_fortnight(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+
+        # HOURLY_INITIAL_LOOKBACK_DAYS (365) + QUERY_PADDING_DAYS at both
+        # ends (2 + 2).
+        assert window_span_days(portal) == 369
+
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+        # INCREMENTAL_LOOKBACK_DAYS (14) + the same padding.
+        assert window_span_days(portal) == 18
+
+    async def test_a_restart_does_not_re_fetch_the_year(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """EFF-1: `self.data` is None on every fresh coordinator.
+
+        This box runs the RC channel and restarts often; without the
+        persisted point, every restart pulled ~8,850 hourly points per
+        series in order to write nothing.
+        """
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+        assert window_span_days(portal) == 369
+        assert await ImportStateStore(hass, UNIQUE_ID).async_load_latest_points() == {
+            SERVICE_ELECTRIC: datetime(2025, 8, 1, 4, tzinfo=timezone.utc)
+        }
+
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert window_span_days(portal) == 18
+
+    async def test_a_rebuild_forces_the_full_window_even_after_a_restart(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """An incremental rebuild would replace a year with a fortnight."""
+        portal.logged_in = True
+        entry = await setup_entry(
+            hass, make_entry(cookies=STORED_COOKIE, options=daily_options())
+        )
+        assert window_span_days(portal) == 369
+
+        portal.chartdata = "chartdata_electric_hourly.json"
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            daily_options(**{CONF_DATA_INTERVAL: DATA_INTERVAL_HOURLY}),
+        )
+        await hass.async_block_till_done()
+
+        assert window_span_days(portal) == 369
+        # ...and the poll after the rebuild settles back to incremental.
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert window_span_days(portal) == 18
+
+    async def test_a_service_that_never_imported_keeps_the_full_window(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """Monthly-only gas imports nothing, so it has nothing to resume."""
+        portal.logged_in = True
+        portal.chartdata = "chartdata_gas.json"
+        entry = await setup_entry(
+            hass,
+            make_entry(
+                cookies=STORED_COOKIE,
+                options={
+                    CONF_SCAN_INTERVAL_HOURS: 12,
+                    CONF_SERVICES: [SERVICE_GAS],
+                    CONF_IMPORT_COST: False,
+                },
+            ),
+        )
+        assert window_span_days(portal) == 369
+
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert window_span_days(portal) == 369
+
+
 class TestSeriesLogging:
     """Series names carry the meter number, so INFO on change only."""
 

@@ -91,6 +91,11 @@ class FakePortal:
         # configure, so a test can prove which granularity was asked for
         # rather than inferring it from the data that came back.
         self.last_usage_interval: str | None = None
+        # (Start, End) of every chart configure, as the `%Y-%m-%d`
+        # strings the portal is actually sent -- so a test can measure
+        # the window that was requested rather than the window the code
+        # says it computes.
+        self.chart_windows: list[tuple[str, str]] = []
 
     # -- session construction ----------------------------------------
 
@@ -174,6 +179,7 @@ class FakePortal:
         form = kwargs.get("data") or {}
         self._last_usage_type = form.get("UsageType")
         self.last_usage_interval = form.get("UsageInterval")
+        self.chart_windows.append((form.get("Start"), form.get("End")))
         widget = load_text("service_buttons.html")
         envelope = {
             "AjaxResults": [

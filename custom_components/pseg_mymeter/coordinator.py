@@ -245,6 +245,9 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         # Last offered series set per service, so the (meter-number
         # bearing) list is logged at INFO on change and DEBUG otherwise.
         self._logged_series: dict[str, list[str]] = {}
+        # Newest data point per service, restored by
+        # `async_load_import_state()`. See `_window()`.
+        self._restored_latest: dict[str, datetime] = {}
 
         @callback
         def _keep_polling() -> None:
@@ -295,6 +298,12 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         finds nothing stored to clear and quietly behaves as a first
         import (see `_async_clear_owned_statistics`).
         """
+        # Restored before anything else can consult it: a fresh
+        # coordinator has `self.data is None`, so without this every
+        # restart and every reload asks the portal for a full year of
+        # hourly reads in order to write zero rows.
+        self._restored_latest = await self._state_store.async_load_latest_points()
+
         stored = await self._state_store.async_load_data_interval()
         previous = resolve_data_interval(stored or LEGACY_DATA_INTERVAL)
         self._pending_rebuild = previous != self.data_interval
@@ -421,6 +430,8 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
             self._pending_rebuild = False
             await self._state_store.async_save_data_interval(self.data_interval)
 
+        await self._async_persist_latest_points(data)
+
         if any(state.status == STATUS_OK for state in data.services.values()):
             # Only a poll that actually got data from at least one
             # service counts as a successful sync. Advancing this on a
@@ -431,6 +442,27 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         data.last_successful_sync = self._last_successful_sync
         await self.async_save_cookies()
         return data
+
+    async def _async_persist_latest_points(self, data: PsegData) -> None:
+        """Remember what has been imported, so a restart stays incremental.
+
+        Written only on change, because this runs on every poll and the
+        steady state is "nothing new". A service that returned nothing on
+        this poll keeps its previous value rather than being dropped --
+        forgetting it would put the next restart back on the full window.
+        """
+        latest = dict(self._restored_latest)
+        latest.update(
+            {
+                service: state.latest_data_point
+                for service, state in data.services.items()
+                if state.latest_data_point is not None
+            }
+        )
+        if latest == self._restored_latest:
+            return
+        self._restored_latest = latest
+        await self._state_store.async_save_latest_points(latest)
 
     def _window(self, service: str) -> tuple[datetime, datetime]:
         """Pick the query window for a service.
@@ -443,14 +475,23 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         been imported before: the whole point is to replace the old
         history, and an incremental window would replace a year of daily
         points with a fortnight of hourly ones.
+
+        "Has this service ever imported anything" comes from the previous
+        poll when there was one, and otherwise from the persisted
+        record -- a fresh coordinator has `self.data is None`, and
+        treating that as "never imported" made every restart re-fetch a
+        year. The overlap in the incremental window is deliberate and is
+        NOT what this changes: the portal revises recent reads, and the
+        import skips anything at or before the last stored point anyway.
         """
         now = dt_util.now().replace(tzinfo=None)
         previous = self.data.services.get(service) if self.data else None
-        incremental = (
-            not self._pending_rebuild
-            and previous is not None
-            and previous.latest_data_point is not None
+        seen_before = (
+            previous.latest_data_point
+            if previous is not None
+            else self._restored_latest.get(service)
         )
+        incremental = not self._pending_rebuild and seen_before is not None
         lookback = (
             INCREMENTAL_LOOKBACK_DAYS if incremental else self._initial_lookback_days()
         )

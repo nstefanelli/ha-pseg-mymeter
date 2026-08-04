@@ -1,18 +1,21 @@
 """Persistence for what the stored statistics actually look like.
 
-One fact lives here: the **data resolution the external statistics on
-disk were built at**. It has to be persisted, and it has to be persisted
-outside the config entry.
+Two facts live here, both observations about the recorder's contents
+rather than settings:
 
-Persisted, because a resolution change is only detectable by comparing
-the new option against the resolution the recorder's existing rows were
-written at, and a config entry reload throws the coordinator (and any
-in-memory copy) away.
+1. The **data resolution the external statistics on disk were built at**.
+   A resolution change is only detectable by comparing the new option
+   against the resolution the recorder's existing rows were written at,
+   and a config entry reload throws the coordinator (and any in-memory
+   copy) away.
+2. The **newest data point seen per service**. Without it `self.data` is
+   `None` on every fresh coordinator, so every restart and every reload
+   re-fetched a full year of hourly reads -- ~8,850 points per series,
+   ~18 ms of event-loop time and ~1.3 MB -- to write zero rows.
 
-Outside the config entry, because it is not a setting -- it is an
-observation about the recorder's contents. Writing it into `entry.data`
-would fire the options update listener on the poll that recorded it,
-which is a re-entrancy hazard for no gain.
+Both are kept outside the config entry, because writing them into
+`entry.data` would fire the options update listener on the poll that
+recorded them, which is a re-entrancy hazard for no gain.
 
 Keyed per account like `CookieStore`, so a second PSE&G account cannot
 make the first one think its statistics were rebuilt.
@@ -20,14 +23,17 @@ make the first one think its statistics were rebuilt.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import STATE_STORAGE_KEY, STATE_STORAGE_VERSION
 
 _DATA_INTERVAL = "data_interval"
+_LATEST_POINTS = "latest_points"
 
 
 class ImportStateStore:
@@ -58,14 +64,46 @@ class ImportStateStore:
         interval = record.get(_DATA_INTERVAL)
         return interval if isinstance(interval, str) else None
 
-    async def async_save_data_interval(self, data_interval: str) -> None:
-        """Record the resolution, leaving other accounts alone."""
+    async def _async_record(self) -> dict[str, Any]:
+        record = (await self._async_accounts()).get(self._account_key)
+        return dict(record) if isinstance(record, dict) else {}
+
+    async def _async_write(self, record: dict[str, Any]) -> None:
         accounts = await self._async_accounts()
-        record = accounts.get(self._account_key)
-        record = dict(record) if isinstance(record, dict) else {}
-        record[_DATA_INTERVAL] = data_interval
         accounts[self._account_key] = record
         await self._store.async_save({"accounts": accounts})
+
+    async def async_save_data_interval(self, data_interval: str) -> None:
+        """Record the resolution, leaving other accounts alone."""
+        record = await self._async_record()
+        record[_DATA_INTERVAL] = data_interval
+        await self._async_write(record)
+
+    async def async_load_latest_points(self) -> dict[str, datetime]:
+        """Return the newest data point seen per service.
+
+        Unparseable or non-string entries are dropped rather than
+        raising: this is a cache, and the only cost of a miss is one
+        full-window fetch.
+        """
+        stored = (await self._async_record()).get(_LATEST_POINTS)
+        if not isinstance(stored, dict):
+            return {}
+        points: dict[str, datetime] = {}
+        for service, raw in stored.items():
+            if not isinstance(raw, str):
+                continue
+            if (parsed := dt_util.parse_datetime(raw)) is not None:
+                points[service] = parsed
+        return points
+
+    async def async_save_latest_points(self, points: dict[str, datetime]) -> None:
+        """Record the newest data point per service."""
+        record = await self._async_record()
+        record[_LATEST_POINTS] = {
+            service: point.isoformat() for service, point in points.items()
+        }
+        await self._async_write(record)
 
     async def async_remove(self) -> None:
         """Drop this account's record (used when an entry is removed)."""
