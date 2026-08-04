@@ -10,6 +10,7 @@ re-import, and the soft refusal of monthly-only data.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 from homeassistant.components.recorder import get_instance
@@ -403,6 +404,10 @@ class TestRebuild:
             usage_reads=[usage(1, 10.0), usage(2, 20.0)],
             cost_reads=None,
         )
+        # The setup import is only *queued* on the recorder; let it land
+        # before the rebuild, so this test measures idempotence rather
+        # than whether the rebuild's probe won a race.
+        await async_wait_recording_done(hass)
         first = await async_import_service(
             hass,
             service=SERVICE_ELECTRIC,
@@ -442,6 +447,8 @@ class TestRebuild:
             usage_reads=[usage(1, 10.0), usage(2, 20.0)],
             cost_reads=daily_cost,
         )
+        # As above: let the queued setup import commit before rebuilding.
+        await async_wait_recording_done(hass)
 
         hourly_cost = [
             CostRead(
@@ -466,6 +473,81 @@ class TestRebuild:
             0.75,
             1.0,
         ]
+
+    async def test_rebuild_sees_rows_that_are_still_queued(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The recorder-queue race, stated as an assertion.
+
+        `async_add_external_statistics` only queues a task, while the
+        `sum` probe reads through the recorder's DB executor -- the two
+        are unordered. Deliberately *no* `async_wait_recording_done()`
+        here: the rebuild must drain the queue itself. If it does not,
+        the probe misses, the wipe is skipped, and the re-import restarts
+        the running total at zero on top of the surviving rows.
+        """
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0), usage(3, 5.0)],
+            cost_reads=None,
+        )
+
+        outcome = await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[hourly(hour, 0.5) for hour in range(4)],
+            cost_reads=None,
+            rebuild=True,
+        )
+        assert outcome.rebuilt == [ELECTRIC_ID]
+        # Restarted from zero *and* nothing survived to sit under it.
+        assert [row[1] for row in await stored_sums(hass, ELECTRIC_ID)] == [
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+        ]
+
+    async def test_every_rewritten_id_is_cleared_even_when_the_probe_misses(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A missed probe must cost a redundant delete, not corruption.
+
+        Clearing an id that holds nothing is a no-op; skipping a clear
+        for an id that does hold something is a permanent sum
+        discontinuity. So the wipe covers every id about to be rewritten,
+        and the probe only decides what is *reported* as rebuilt.
+        """
+        with (
+            patch(
+                "custom_components.pseg_mymeter.statistics_import._async_last_stored",
+                return_value=None,
+            ),
+            patch.object(get_instance(hass), "async_clear_statistics") as clear,
+        ):
+            outcome = await async_import_service(
+                hass,
+                service=SERVICE_ELECTRIC,
+                meter=METER,
+                usage_reads=[hourly(hour, 1.0) for hour in range(4)],
+                cost_reads=[
+                    CostRead(
+                        start_time=portal_dt(2025, 6, 1, hour),
+                        end_time=portal_dt(2025, 6, 1, hour + 1),
+                        provided_cost=0.25,
+                    )
+                    for hour in range(4)
+                ],
+                rebuild=True,
+            )
+
+        assert clear.call_count == 1
+        assert clear.call_args[0][0] == [ELECTRIC_ID, ELECTRIC_COST_ID]
+        # Nothing was seen, so nothing is reported as rebuilt.
+        assert outcome.rebuilt == []
 
     async def test_a_series_not_being_rewritten_is_never_cleared(
         self, hass: HomeAssistant

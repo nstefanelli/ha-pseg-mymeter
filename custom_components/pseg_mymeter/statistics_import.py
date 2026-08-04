@@ -294,29 +294,40 @@ async def _async_clear_owned_statistics(
       caller passes the ids for one service and meter, which are the only
       ones this integration owns. Nothing else in the recorder is
       reachable from here.
-    - **It probes before it deletes.** An id with nothing stored is left
-      alone and reported as untouched, so a "rebuild" on a fresh install
-      is indistinguishable from a first import -- no delete, no log, no
-      scary reason string on a sensor.
+    - **It clears every id it was handed, and probes only to report.**
+      Clearing an id that holds nothing is a no-op (the recorder deletes
+      the metadata rows matching the ids, and matches none). A *missed*
+      probe, by contrast, is corruption: the wipe would be skipped while
+      `_async_import_series(rebuild=True)` still restarts the running
+      total at zero on top of the surviving rows, leaving a permanent
+      discontinuity that can only be repaired by wiping the whole series.
+      So the probe result decides what is *reported* as rebuilt -- which
+      is what keeps a fresh install from being told its statistics were
+      rebuilt -- and never what is deleted.
 
-    Ordering is safe without waiting: `async_clear_statistics` and
-    `async_add_external_statistics` both queue tasks onto the recorder's
-    single task queue, so the wipe is guaranteed to run before the
-    re-import behind it. The `sum` probe happens *before* the wipe is
-    queued, so it never races either.
+    Ordering is the reason for the `async_block_till_done()`. A previous
+    poll's `async_add_external_statistics` only *queues* a task on the
+    recorder's task queue, while `_async_last_stored` reads through the
+    recorder's DB executor: the two are unordered with respect to each
+    other, so without draining the queue first the probe can run against
+    rows that are about to exist and see nothing.
     """
+    # Drain anything a previous import left queued, so the probe below
+    # sees the rows that are really going to be on disk.
+    await get_instance(hass).async_block_till_done()
+
     existing = [
         statistic_id
         for statistic_id in statistic_ids
         if await _async_last_stored(hass, statistic_id) is not None
     ]
-    if not existing:
-        return []
-    _LOGGER.info(
-        "Clearing external statistics %s ahead of a full re-import",
-        ", ".join(existing),
-    )
-    get_instance(hass).async_clear_statistics(existing)
+    if existing:
+        _LOGGER.info(
+            "Clearing external statistics %s ahead of a full re-import",
+            ", ".join(existing),
+        )
+    # Every id about to be rewritten, not just the ones the probe saw.
+    get_instance(hass).async_clear_statistics(list(statistic_ids))
     return existing
 
 
