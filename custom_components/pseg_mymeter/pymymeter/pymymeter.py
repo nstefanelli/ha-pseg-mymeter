@@ -48,7 +48,12 @@ from .const import (
     UsageRead,
     UsageType,
 )
-from .exceptions import DataException, InvalidAuth, TokenErrorException
+from .exceptions import (
+    DataException,
+    InvalidAuth,
+    SessionExpired,
+    TokenErrorException,
+)
 from .parsers import (
     detect_auth_bounce,
     extract_ajax_html,
@@ -246,12 +251,19 @@ class MyMeter:
         )
         return parse_service_options(extract_ajax_html(envelope))
 
-    async def _async_pseg_dashboard_html(self) -> str:
+    async def _async_pseg_dashboard_html(self) -> tuple[str, str]:
         """GET the dashboard, switching service first when one is selected.
 
         /Dashboard/SetServiceType?ServiceType=N responds with the
         dashboard HTML for that service, carrying the fresh
         __RequestVerificationToken needed for the chart POST.
+
+        Returns (html, final_url) and raises `SessionExpired` when the
+        request bounced to the login wall. This is the *data* path, so
+        the check has to live here rather than only in a separate
+        liveness probe: a session that dies between a probe and the pull
+        behind it would otherwise surface as a missing verification
+        token, which reads as a portal bug rather than as "log in again".
         """
         if self._service_type is not None:
             url = (
@@ -261,7 +273,16 @@ class MyMeter:
         else:
             url = f"{self.host}/Dashboard"
         async with self.session.get(url) as response:
-            return await response.text()
+            html = await response.text()
+            final_url = str(response.url)
+        if detect_auth_bounce(
+            html, final_url, okta_host=getattr(self.auth, "okta_host", None)
+        ):
+            raise SessionExpired(
+                "The portal session is no longer valid (request for "
+                f"{url} landed on the login page)"
+            )
+        return html, final_url
 
     async def _async_pseg_chart(
         self,
@@ -276,7 +297,7 @@ class MyMeter:
         changed ("UsageInterval"); the upstream "StorageType" value does
         not apply here.
         """
-        html = await self._async_pseg_dashboard_html()
+        html, _ = await self._async_pseg_dashboard_html()
         token = parse_verification_token(html)
         if not token:
             raise TokenErrorException
@@ -337,6 +358,15 @@ class MyMeter:
             f"unixTimeStart={start_ms}&unixTimeEnd={end_ms}"
         )
         payload = json.loads(await self._fetch_page(data_url))
+        if not isinstance(payload, dict):
+            # A JSON body that is not an object -- `null`, or a bare list
+            # -- is a legal parse and an illegal envelope. Reaching
+            # `.get()` on it raises AttributeError, which escapes every
+            # handler the caller has and takes the entities unavailable
+            # with a traceback instead of a stated reason.
+            raise DataException(
+                f"ChartData returned a {type(payload).__name__}, not an object"
+            )
         self.save_cookies()
 
         self.last_series_names = [
@@ -450,14 +480,14 @@ class MyMeter:
 
     async def async_get_cost_reads(
         self,
-        start_state: datetime,
+        start_date: datetime,
         end_date: Optional[datetime] = None,
         chart_overrides: Optional[dict[str, str]] = None,
     ) -> list[CostRead] | None:
         """Return Cost Reads."""
         if self.variant is PortalVariant.PSEG:
             points, _ = await self._async_get_pseg_points(
-                start_state, end_date, UsageType.COST
+                start_date, end_date, UsageType.COST
             )
             if not points:
                 raise DataException("No cost data returned.")
@@ -470,7 +500,7 @@ class MyMeter:
                 for start_time, end_time, value in self._points_to_intervals(points)
             ]
         reads = await self._async_get_dated_data(
-            start_date=start_state,
+            start_date=start_date,
             end_date=end_date,
             cost_or_consumption=UsageType.COST,
             chart_overrides=chart_overrides,

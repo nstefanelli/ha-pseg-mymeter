@@ -233,7 +233,7 @@ class TestPsegMyMeterFlow:
     def test_cost_reads(self):
         meter, session = self._meter("chartdata_gas.json")
         meter.select_service(ServiceType.NATURAL_GAS)
-        reads = run(meter.async_get_cost_reads(start_state=datetime(2025, 5, 1)))
+        reads = run(meter.async_get_cost_reads(start_date=datetime(2025, 5, 1)))
         assert [r.provided_cost for r in reads] == [24.044, 20.867, 18.5, 26.1]
         chart_form = session.requests_to("/Dashboard/Chart/")[0][2]["data"]
         assert chart_form["UsageType"] == "3"

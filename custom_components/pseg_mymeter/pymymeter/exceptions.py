@@ -9,6 +9,17 @@ class TokenErrorException(Exception):
     """Error to indicate no __RequestVerificationToken found."""
 
 
+class SessionExpired(Exception):
+    """An authenticated request landed on the login wall.
+
+    Raised from the data path, not just from an explicit liveness probe.
+    A portal session can die *between* a probe and the pull behind it, in
+    which case the pull runs logged out and would otherwise surface as a
+    generic parse failure -- indistinguishable from a portal bug, and so
+    never routed to re-authentication.
+    """
+
+
 class InvalidAuth(Exception):
     """Error to indicate invalid authentication."""
 

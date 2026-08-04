@@ -8,9 +8,17 @@ report on the *health* of that pipeline, not on energy values.
 Session handling is the part with teeth. PSE&G's Okta org challenges MFA
 on every login, so a poll that has to log in cannot complete unattended.
 The strategy is therefore: hold one long-lived in-memory cookie jar,
-persist it across restarts, probe it cheaply before each poll, and if it
-is genuinely dead, hand off to Home Assistant's reauth flow rather than
-failing forever in the background.
+persist it across restarts, and let the *poll itself* discover a dead
+session -- the portal bounces authenticated requests to a login page,
+which `pymymeter` raises as `SessionExpired` -- then hand off to Home
+Assistant's reauth flow rather than failing forever in the background.
+
+There is deliberately no pre-poll liveness probe. It could not prove the
+session would survive the request behind it, so the data path had to
+detect the bounce anyway; and the login it guarded always costs an SMS
+against this org, spending a text message to learn something reauth is
+about to ask the user for. An empty cookie jar is the one case where a
+login is the only move available.
 """
 
 from __future__ import annotations
@@ -23,7 +31,7 @@ from typing import Any
 import aiohttp
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
@@ -68,9 +76,9 @@ from .pymymeter.exceptions import (
     InvalidAuth,
     MfaRequired,
     SamlError,
+    SessionExpired,
     TokenErrorException,
 )
-from .pymymeter.parsers import detect_auth_bounce
 from .state import ImportStateStore
 from .statistics_import import (
     ImportOutcome,
@@ -322,27 +330,45 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         self.update_interval = timedelta(hours=float(hours))
         _LOGGER.debug("Poll interval set to %s h", hours)
 
-    async def _async_session_is_live(self) -> bool:
-        """Cheap probe: does the stored session still reach the dashboard?
-
-        Uses the library's own bounce detector, which is what proved the
-        cookie-reuse behaviour live -- dead cookies redirect to
-        /Home/Login or out to the Okta host and render the login form.
-        """
-        async with self._session.get(f"{PSEG_HOST}/Dashboard") as response:
-            html = await response.text()
-            url = str(response.url)
-        return not detect_auth_bounce(html, url, okta_host=OKTA_HOST)
+    @callback
+    def _async_reauth_in_progress(self) -> bool:
+        """Is the user already being asked to re-authenticate this entry?"""
+        return any(
+            flow["context"].get("entry_id") == self.config_entry.entry_id
+            for flow in self.hass.config_entries.flow.async_progress_by_handler(
+                DOMAIN,
+                include_uninitialized=True,
+                match_context={"source": SOURCE_REAUTH},
+            )
+        )
 
     async def _async_ensure_session(self) -> None:
-        """Make sure the portal session is usable, or hand off to reauth."""
-        try:
-            if await self._async_session_is_live():
-                return
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise UpdateFailed(f"Cannot reach the PSE&G portal: {err}") from err
+        """Log in only when there is no session to try at all.
 
-        _LOGGER.info("Stored PSE&G session is no longer valid; logging in again")
+        There is deliberately **no liveness probe** here. A probe cannot
+        prove the session will survive the pull behind it, so the pull
+        has to detect a dead session anyway (`SessionExpired`, mapped to
+        reauth in `_async_poll_service`); with that in place a probe is
+        one wasted HTTP request out of every poll's seven, and its only
+        other effect was harmful. Against this org `async_login()` always
+        sends an SMS and then raises `MfaRequired`, so probing-then-
+        logging-in spent a text message to learn something reauth is
+        about to ask the user for -- and the code in that text is
+        invalidated by the one reauth itself sends.
+
+        An empty jar is different: there is nothing to try, so a login is
+        the only move available.
+        """
+        if len(self._session.cookie_jar):
+            return
+
+        if self._async_reauth_in_progress():
+            # A reload while the user is typing a code must not trigger a
+            # second SMS: the new one invalidates the code in hand, which
+            # is the unwinnable loop `config_flow` is written to avoid.
+            raise ConfigEntryAuthFailed("re-authentication is already pending")
+
+        _LOGGER.info("No stored PSE&G session; logging in")
         try:
             await self._meter.async_login()
         except MfaRequired as err:
@@ -439,6 +465,14 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
             usage_reads = await self._meter.async_get_usage_reads(
                 start_date=start, end_date=end
             )
+        except SessionExpired as err:
+            # The session died mid-poll. Without this the chart POST runs
+            # against a logged-out session, fails as a generic parse
+            # error, and reauth is never started -- so nothing recovers
+            # and, with sticky health signals, nothing alarms either.
+            raise ConfigEntryAuthFailed(
+                f"The PSE&G session expired during the {service} poll: {err}"
+            ) from err
         except DataException as err:
             # Empty is NOT an error: the one-to-two-day lag window and a
             # portal outage both produce it legitimately, and marking the
@@ -463,16 +497,26 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
         if self.import_cost:
             try:
                 cost_reads = await self._meter.async_get_cost_reads(
-                    start_state=start, end_date=end
+                    start_date=start, end_date=end
                 )
+            except SessionExpired as err:
+                raise ConfigEntryAuthFailed(
+                    f"The PSE&G session expired during the {service} cost poll: {err}"
+                ) from err
             except DataException as err:
                 _LOGGER.debug("No %s cost data returned: %s", service, err)
-            except (aiohttp.ClientError, TimeoutError) as err:
-                raise UpdateFailed(f"Fetching {service} cost failed: {err}") from err
-            except (TokenErrorException, ValueError) as err:
+            except (
+                aiohttp.ClientError,
+                TimeoutError,
+                TokenErrorException,
+                ValueError,
+            ) as err:
                 # Cost is a bonus series; never let it take usage down
                 # with it, because usage is the one feeding the Energy
-                # dashboard.
+                # dashboard. Raising `UpdateFailed` here would discard the
+                # usage reads already fetched -- the whole poll, and the
+                # SMS-free session it rode in on, thrown away over the
+                # optional half of it.
                 _LOGGER.warning("Fetching %s cost failed: %s", service, err)
 
         outcome: ImportOutcome = await async_import_service(

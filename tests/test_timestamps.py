@@ -96,7 +96,7 @@ class TestCostReadTimestampsAreAware:
     def test_cost_reads_are_tz_aware(self):
         meter = make_meter("chartdata_gas.json")
         meter.select_service(ServiceType.NATURAL_GAS)
-        reads = run(meter.async_get_cost_reads(start_state=datetime(2025, 5, 1)))
+        reads = run(meter.async_get_cost_reads(start_date=datetime(2025, 5, 1)))
         assert reads
         assert all(r.start_time.tzinfo is not None for r in reads)
         assert all(r.end_time.tzinfo is not None for r in reads)

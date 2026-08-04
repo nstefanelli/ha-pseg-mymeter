@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
+import aiohttp
+import pytest
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.components.sensor import SensorDeviceClass
@@ -24,6 +27,7 @@ from custom_components.pseg_mymeter.const import (
     DATA_INTERVAL_DAILY,
     DATA_INTERVAL_HOURLY,
     DOMAIN,
+    PSEG_HOST,
     SERVICE_ELECTRIC,
     SERVICE_GAS,
     STATUS_ERROR,
@@ -32,6 +36,7 @@ from custom_components.pseg_mymeter.const import (
     STATUS_SKIPPED,
 )
 from custom_components.pseg_mymeter.cookies import CookieStore
+from custom_components.pseg_mymeter.pymymeter import MyMeter
 from custom_components.pseg_mymeter.pymymeter.const import UsageInterval
 from custom_components.pseg_mymeter.state import ImportStateStore
 
@@ -116,10 +121,17 @@ class TestSetup:
         values = [morsel.value for morsel in coordinator_session.cookie_jar]
         assert "from-storage" in values
 
-    async def test_dead_session_that_needs_mfa_triggers_reauth(
+    async def test_dead_session_triggers_reauth_without_spending_an_sms(
         self, hass: HomeAssistant, portal: FakePortal
     ) -> None:
-        """Unattended re-login is impossible here, so ask the user."""
+        """Unattended re-login is impossible here, so ask the user.
+
+        And ask *without* logging in first. Against this org a background
+        `async_login()` always sends a text and then raises `MfaRequired`
+        anyway, so the pre-emptive login only burned an SMS whose code is
+        invalidated by the one the reauth flow itself sends -- the
+        unwinnable loop `config_flow` is written to avoid.
+        """
         portal.logged_in = False
         entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
 
@@ -130,9 +142,8 @@ class TestSetup:
             if flow["handler"] == DOMAIN
         ]
         assert flows and flows[0]["context"]["source"] == "reauth"
-        # The SMS was sent by the login attempt, which is why the flow
-        # goes straight to asking for the code.
-        assert portal.challenge_calls == 1
+        assert portal.authn_calls == 0
+        assert portal.challenge_calls == 0
 
     async def test_cookies_are_persisted_after_a_successful_poll(
         self, hass: HomeAssistant, portal: FakePortal
@@ -154,6 +165,92 @@ class TestSetup:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED
+
+
+class TestSessionRecovery:
+    """A dead session must reach reauth, and cost at most one SMS."""
+
+    async def test_a_session_that_dies_mid_poll_triggers_reauth(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """The gap a pre-poll probe could never close.
+
+        The probe said "live", then the session died before the chart
+        POST. That POST used to come back as a login page, fail as a
+        generic parse error, and never start reauth -- so nothing
+        recovered and, since a stale statistic makes nothing unavailable,
+        nothing alarmed for up to a poll interval.
+        """
+        portal.logged_in = True
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+        assert entry.state is ConfigEntryState.LOADED
+
+        portal.logged_in = False
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+        flows = [
+            flow
+            for flow in hass.config_entries.flow.async_progress()
+            if flow["handler"] == DOMAIN
+        ]
+        assert flows and flows[0]["context"]["source"] == "reauth"
+        assert portal.challenge_calls == 0
+
+    async def test_no_liveness_probe_is_issued(
+        self, hass: HomeAssistant, portal: FakePortal, offline
+    ) -> None:
+        """EFF-2: one fewer HTTP request out of every seven."""
+        portal.logged_in = True
+        coordinator_session, _ = offline
+        await setup_entry(
+            hass,
+            make_entry(
+                cookies=STORED_COOKIE,
+                options={
+                    CONF_SCAN_INTERVAL_HOURS: 12,
+                    CONF_SERVICES: [SERVICE_ELECTRIC],
+                    CONF_IMPORT_COST: True,
+                },
+            ),
+        )
+
+        bare_dashboard = [
+            call
+            for call in coordinator_session.calls
+            if call[0] == "GET" and call[1] == f"{PSEG_HOST}/Dashboard"
+        ]
+        assert bare_dashboard == []
+        # Usage and cost, three requests each: SetServiceType, the chart
+        # configure POST, and ChartData.
+        assert len(coordinator_session.calls) == 6
+
+    async def test_a_pending_reauth_does_not_trigger_a_second_sms(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """R-6: a set-up attempt while the user is typing a code.
+
+        A second text invalidates the code already on the user's phone,
+        so the code being typed can never work -- and each attempt walks
+        the account towards an Okta lockout.
+
+        Unload-then-set-up rather than `async_reload()` on purpose:
+        `async_reload()` aborts the entry's reauth flow before reloading
+        (`config_entries._abort_reauth_flows`), so no flow is in progress
+        for the guard to see. That path is covered instead by only ever
+        logging in when the jar is empty -- see the other tests here.
+        """
+        entry = await setup_entry(hass, make_entry(cookies=[]))
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+        assert portal.authn_calls == 1
+        assert portal.challenge_calls == 1
+
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert portal.authn_calls == 1
+        assert portal.challenge_calls == 1
 
 
 class TestPolling:
@@ -229,6 +326,25 @@ class TestPolling:
         assert state.imported == 0
         assert state.reason
 
+    @pytest.mark.parametrize("body", ["null", "[1, 2, 3]"])
+    async def test_a_non_object_json_body_is_a_stated_reason_not_a_traceback(
+        self, hass: HomeAssistant, portal: FakePortal, body: str
+    ) -> None:
+        """`null` and a bare list parse fine and are not envelopes.
+
+        Reaching `.get()` on either raises AttributeError, which escapes
+        every handler the coordinator has: entities unavailable, and a
+        traceback in the log instead of a reason on a sensor.
+        """
+        portal.logged_in = True
+        portal.chartdata_body = body
+        entry = await setup_entry(hass, make_entry(cookies=STORED_COOKIE))
+
+        assert entry.state is ConfigEntryState.LOADED
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.status == STATUS_NO_DATA
+        assert "not an object" in state.reason
+
     async def test_missing_cost_series_does_not_sink_usage(
         self, hass: HomeAssistant, portal: FakePortal
     ) -> None:
@@ -252,6 +368,41 @@ class TestPolling:
         assert state.statistic_ids == [
             "pseg_mymeter:electric_000000012345_consumption"
         ]
+
+    async def test_a_cost_transport_failure_does_not_discard_the_usage_reads(
+        self, hass: HomeAssistant, portal: FakePortal
+    ) -> None:
+        """BUG-5: cost is the optional half; usage is already in hand.
+
+        Raising `UpdateFailed` from the cost branch threw away usage
+        reads that had already been fetched -- the whole poll, and the
+        SMS-free session it rode in on, lost to the bonus series.
+        """
+        portal.logged_in = True
+        real_get_cost_reads = MyMeter.async_get_cost_reads
+
+        async def _fail_cost(self, *args, **kwargs):
+            raise aiohttp.ClientConnectionError("connection reset")
+
+        with patch.object(MyMeter, "async_get_cost_reads", _fail_cost):
+            entry = await setup_entry(
+                hass,
+                make_entry(
+                    cookies=STORED_COOKIE,
+                    options={
+                        CONF_SCAN_INTERVAL_HOURS: 12,
+                        CONF_SERVICES: [SERVICE_ELECTRIC],
+                        CONF_IMPORT_COST: True,
+                    },
+                ),
+            )
+
+        assert MyMeter.async_get_cost_reads is real_get_cost_reads
+        assert entry.state is ConfigEntryState.LOADED
+        state = entry.runtime_data.data.services[SERVICE_ELECTRIC]
+        assert state.status == STATUS_OK
+        assert state.imported == 3
+        assert state.statistic_ids == [ELECTRIC_ID]
 
 
 class TestOptionsApplication:
