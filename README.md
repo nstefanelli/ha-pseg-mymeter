@@ -91,16 +91,16 @@ nothing to put back.
 
 ## What you get
 
-Two diagnostic sensors (*Last successful sync*, *Latest data point*) and
-one external statistic per meter per service:
+Three diagnostic sensors (*Last successful sync*, *Latest data point*,
+*Status*) and one external statistic per meter per service:
 
 ```
 pseg_mymeter:<service>_<meter>_consumption
 pseg_mymeter:<service>_<meter>_cost          # only with "import cost" on
 ```
 
-Alarm on the **age** of the two sensors, not on their availability — see
-the design note below.
+Alarm on the **age** of the two timestamps or on the *Status* state, not
+on availability — see the design note below.
 
 ## Why this exists
 
@@ -182,9 +182,13 @@ Things that are easy to get wrong here, and were:
   the session down, so it can never cost you a text message.
 - **Availability lies for this data class.** A dead portal session
   leaves every statistic in place and every entity "available" while the
-  data quietly stops advancing. The honest health signal is the *age* of
-  the two diagnostic sensors, e.g. alarm when *Last successful sync* is
-  older than a day or *Latest data point* is older than three.
+  data quietly stops advancing. The honest health signals are the *age*
+  of the two timestamps and the *Status* state, e.g. alarm when *Last
+  successful sync* is older than a day, when *Latest data point* is
+  older than three, or when *Status* is `error`. All three are written
+  so those alarms can fire: the sync timestamp only advances on a poll
+  that got data, and the data-point timestamp is sticky rather than
+  going `unknown` — an `unknown` state has no age.
 - **A wrong MFA code must never re-authenticate.** Re-running authn
   sends a second SMS, which invalidates the code already on the user's
   phone — an unwinnable loop that also walks the account towards an Okta
@@ -202,8 +206,8 @@ custom_components/pseg_mymeter/
 ├── coordinator.py         # session handling and polling
 ├── statistics_import.py   # timestamps, statistic ids, sum continuity
 ├── cookies.py             # Store-backed cookie persistence
-├── state.py               # what resolution the stored statistics are at
-├── sensor.py              # the two diagnostic timestamps
+├── state.py               # resolution + newest point of the stored stats
+├── sensor.py              # the diagnostic timestamps and status
 ├── diagnostics.py
 ├── strings.json + translations/en.json
 └── pymymeter/             # vendored portal client — see VENDORED.md

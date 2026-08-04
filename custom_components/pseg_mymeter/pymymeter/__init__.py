@@ -23,6 +23,7 @@ from .exceptions import (
     MfaRequired,
     OktaAuthError,
     SamlError,
+    SessionExpired,
     TokenErrorException,
 )
 from .helpers import (
@@ -30,6 +31,7 @@ from .helpers import (
     SpacingCheck,
     check_import_spacing,
     min_read_spacing,
+    representative_read_spacing,
 )
 from .pymymeter import DEFAULT_HOST, MyMeter
 
@@ -51,9 +53,11 @@ __all__ = [
     "OktaAuthError",
     "OktaSamlAuth",
     "PortalVariant",
+    "representative_read_spacing",
     "SamlError",
     "Service",
     "ServiceType",
+    "SessionExpired",
     "SpacingCheck",
     "TokenErrorException",
     "UsageInterval",

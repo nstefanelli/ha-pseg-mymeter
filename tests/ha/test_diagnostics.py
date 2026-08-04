@@ -61,3 +61,9 @@ async def test_useful_context_survives(
     ]
     assert "Temperature" in electric["series_offered"]
     assert diagnostics["coordinator"]["update_interval"] == "12:00:00"
+    # The pipeline's own health, not just the coordinator's, so a
+    # download stands on its own.
+    assert diagnostics["coordinator"]["status"] == "ok"
+    assert diagnostics["coordinator"]["reason"] is None
+    assert diagnostics["coordinator"]["data_interval"] == "hourly"
+    assert diagnostics["coordinator"]["latest_data_point"] is not None

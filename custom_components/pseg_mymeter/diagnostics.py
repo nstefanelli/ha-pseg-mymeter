@@ -82,6 +82,12 @@ async def async_get_config_entry_diagnostics(
             "last_update_success": coordinator.last_update_success,
             "last_successful_sync": data.last_successful_sync if data else None,
             "latest_data_point": data.latest_data_point if data else None,
+            # The same three signals the diagnostic entities carry, so a
+            # download stands on its own: `last_update_success` above is
+            # about the coordinator, these are about the pipeline.
+            "status": data.status if data else None,
+            "reason": data.reason if data else None,
+            "data_interval": coordinator.data_interval,
         },
         "services": services,
     }
