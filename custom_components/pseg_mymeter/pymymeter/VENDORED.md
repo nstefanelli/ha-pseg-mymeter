@@ -21,7 +21,9 @@ a shipped artifact; this vendored copy is what runs.
 ## Runtime dependencies
 
 `aiohttp` only, which Home Assistant core already provides — which is
-why `manifest.json` declares an empty `requirements` list. **Do not add
+why `manifest.json` declares an empty `requirements` list. `auth.py`
+also imports `yarl`, which is a hard dependency *of* `aiohttp` and so is
+present wherever aiohttp is; it is not a new requirement. **Do not add
 one without re-checking:** if a third-party import creeps into this tree
 it must either be declared in the manifest or be guaranteed by HA core.
 
@@ -79,13 +81,21 @@ So the library returns exactly what the portal sent, as tz-aware UTC.
 instants — in Home Assistant:
 
 ```python
-dt_util.start_of_local_day(read.start_time.replace(tzinfo=None))
+wall = read.start_time.replace(tzinfo=None, minute=0, second=0, microsecond=0)
+utc = dt_util.as_utc(wall.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE))
 ```
 
-Never `dt_util.utc_from_timestamp`. Getting this wrong misfiles every
-reading by a day, and undoing it means wiping the whole statistic.
-`tests/test_timestamps.py` pins both halves: awareness *and* that the
-wall-clock fields are not shifted.
+That is what `statistics_import.portal_time_to_utc()` does (plus logging
+for the two DST edge cases).
+
+Never `dt_util.utc_from_timestamp`, which misfiles every reading by a
+day. **Nor `dt_util.start_of_local_day()`**, which this file used to
+recommend: it was right at 0.2.0, when the integration imported daily
+reads only, but the 0.3.0 default is hourly and flooring to local
+midnight would collapse a day's 24 buckets into one. Undoing either
+means wiping the whole statistic. `tests/test_timestamps.py` pins both
+halves of the library's contract: awareness *and* that the wall-clock
+fields are not shifted.
 
 ### 3. MFA challenge state survives a wrong passcode (`auth.py`, `parsers.py`, `exceptions.py`)
 
@@ -127,6 +137,57 @@ actually returned rather than trusting the interval that was asked for,
 and reports a plain-English `reason` so the integration can **fail soft**
 — skipping the import and saying why, so enabling gas before its daily
 feed exists simply starts working the day the feed appears.
+
+The measurement is `representative_read_spacing()`, the **median** gap.
+Not the minimum, which it originally was: a monthly billing series with
+one off-cycle pair in it (a meter swap, or an estimated read followed
+hours later by the actual one) reports a spacing of a few hours and
+sails through. Not the maximum either, which would refuse an otherwise
+hourly year over one outage. On an even number of gaps the lower middle
+gap is taken rather than the average of the two, so that three daily
+reads with one day missing measure as daily rather than as 36 h.
+`min_read_spacing()` is still exported and still reported on
+`SpacingCheck.min_spacing`, because it is what distinguishes "monthly"
+from "monthly with a meter swap in it" on a diagnostic entity.
+
+### 7. `SessionExpired` on the data path (`exceptions.py`, `pymymeter.py`)
+
+`_async_pseg_dashboard_html()` returns `(html, url)` and raises the new
+`SessionExpired` when `detect_auth_bounce()` fires. The portal bounces
+authenticated requests to a login page, and a session can die *between*
+a liveness probe and the pull behind it — in which case the pull used to
+fail as a missing `__RequestVerificationToken`, which reads as a portal
+bug rather than as "log in again". The HA layer maps `SessionExpired` to
+`ConfigEntryAuthFailed` and, because of it, no longer probes at all.
+
+### 8. Malformed ChartData envelopes (`pymymeter.py`)
+
+`_async_get_pseg_points()` checks `isinstance(payload, dict)` before
+using it. A body that is valid JSON but not an object (`null`, a bare
+list) otherwise reached `.get()` and raised `AttributeError`, which is
+not in any caller's except clause.
+
+### 9. Multi-match warning on series selection (`parsers.py`)
+
+`select_meter_series()` still takes the first match, but logs a WARNING
+naming every candidate when there is more than one. On a net-metered
+solar account the delivered / received / netted series all carry the
+meter number, so the first is a guess — and a wrong guess welds the
+wrong quantity onto a running total.
+
+### 10. The Okta sessionToken is stripped from `SamlError` (`auth.py`)
+
+When Okta answers the SSO URL without redirecting, `response.url` is
+still the requested URL, which carries `?sessionToken=<live credential>`.
+That went verbatim into a `SamlError` that consumers log at
+WARNING/ERROR. The query is removed with `URL(page_url).with_query(None)`
+before interpolation.
+
+### 11. `async_get_cost_reads(start_date=)` (`pymymeter.py`)
+
+Upstream's first parameter is named `start_state`, which is a typo for
+`start_date` (its sibling `async_get_usage_reads` uses `start_date`) and
+forced an odd keyword at every call site. Renamed.
 
 ### 5. Last-ChartData series names exposed (`pymymeter.py`)
 

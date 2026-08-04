@@ -131,9 +131,21 @@ Things that are easy to get wrong here, and were:
 - **The portal's epoch timestamps are local wall time stamped as UTC.**
   A June point and a December point both land on exactly 00:00 UTC —
   true instants at local midnight would differ by an hour across DST.
-  Convert with `dt_util.start_of_local_day()`, never
-  `dt_util.utc_from_timestamp()`. Getting this wrong misfiles every
-  reading by a day and requires wiping the whole statistic to fix.
+  So the wall-clock fields are the signal: strip the tzinfo, floor to
+  the hour, reinterpret in HA's own zone, then convert to UTC. That is
+  `statistics_import.portal_time_to_utc()`, and it is roughly
+
+  ```python
+  wall = read.start_time.replace(tzinfo=None, minute=0, second=0, microsecond=0)
+  utc = dt_util.as_utc(wall.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE))
+  ```
+
+  Never `dt_util.utc_from_timestamp()`, which misfiles every reading by
+  a day. And **not** `dt_util.start_of_local_day()` either: that was
+  correct at 0.2.0, when only daily reads were imported, but since 0.3.0
+  the default is hourly and flooring to local midnight would collapse 24
+  buckets into one. Getting either wrong requires wiping the whole
+  statistic to fix.
 - **MFA is mandatory.** `rememberDevice=true` plus a persistent
   `context.deviceToken` does not suppress the next challenge; that is
   org policy. Session cookies are persisted (via `helpers.storage.Store`)

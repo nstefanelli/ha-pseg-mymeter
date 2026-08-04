@@ -18,9 +18,15 @@
    it (the recorder rejects naive timestamps outright). Consumers must
    reinterpret the wall-clock fields as local time, e.g. in HA::
 
-       dt_util.start_of_local_day(read.start_time.replace(tzinfo=None))
+       wall = read.start_time.replace(
+           tzinfo=None, minute=0, second=0, microsecond=0
+       )
+       utc = dt_util.as_utc(wall.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE))
 
    Treating them as true instants misfiles every reading by a day.
+   ``dt_util.start_of_local_day()`` is **not** the conversion either: it
+   was, back when only daily reads were consumed, but it floors to local
+   midnight and would collapse a day of hourly reads into one bucket.
 
 .. note:: ``cookie_file`` / :meth:`MyMeter.save_cookies` and
    :meth:`MyMeter.print_data` do blocking file I/O. Do not use them from

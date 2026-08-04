@@ -9,9 +9,10 @@ These tests pin BOTH halves of the contract:
 1. timestamps are tz-aware, and
 2. their wall-clock fields are exactly what the portal sent -- the
    library must NOT shift them. The portal stamps local wall time as
-   UTC, and reinterpreting that is the consumer's job (HA uses
-   `dt_util.start_of_local_day`). A "helpful" conversion here would
-   misfile every reading by a day.
+   UTC, and reinterpreting that is the consumer's job (HA floors the
+   wall clock to the hour, attaches its own zone and converts; see
+   `statistics_import.portal_time_to_utc`). A "helpful" conversion here
+   would misfile every reading by a day.
 """
 
 import asyncio

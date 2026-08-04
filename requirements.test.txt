@@ -1,6 +1,24 @@
-aiohttp>=3.8
-pytest>=8
-# Brings Home Assistant itself, plus pytest-asyncio and the recorder test
-# fixtures. Required by tests/ha/; the library suite in tests/ skips
-# itself when this is absent.
-pytest-homeassistant-custom-component>=0.13
+# Pinned, because this file's whole job is to fix which Home Assistant
+# the tests run against, and unpinned it did not do that job.
+#
+# `pytest-homeassistant-custom-component` brings Home Assistant itself,
+# plus pytest-asyncio and the recorder test fixtures. It is required by
+# tests/ha/; the library suite in tests/ skips itself when it is absent.
+# Because it pins HA exactly, pinning it pins HA.
+#
+# Left open, pip resolved it by interpreter: 0.13.109 (HA 2024.3.3) on
+# Python 3.11, 0.13.316 (HA 2026.2.3) on Python 3.13 — two years apart,
+# with nothing in the test output saying which one ran. (3.11 could never
+# actually have run the HA suite: coordinator.py uses the PEP 695 `type`
+# statement, which needs 3.12+.)
+#
+# KNOWN VERSION GAP: production is Home Assistant 2026.8.0b1, on the RC
+# channel; this pin is about six months behind it and there is no
+# pytest-homeassistant-custom-component release for 2026.8 yet. The
+# recorder statistics API is the surface most likely to drift
+# (`async_add_external_statistics`, `StatisticMetaData`, `unit_class`),
+# so re-check it against production when bumping this rather than
+# trusting a green suite.
+aiohttp==3.13.3
+pytest==9.0.0
+pytest-homeassistant-custom-component==0.13.316

@@ -10,7 +10,9 @@ requires-python = ">=3.13"
 dependencies = ["aiohttp>=3.8"]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-homeassistant-custom-component>=0.13"]
+# Kept in step with requirements.test.txt, which explains the pins and
+# the known gap to the Home Assistant version running in production.
+test = ["pytest==9.0.0", "pytest-homeassistant-custom-component==0.13.316"]
 
 [project.urls]
 "Homepage" = "https://github.com/nstefanelli/ha-pseg-mymeter"

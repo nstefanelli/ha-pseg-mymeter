@@ -12,9 +12,12 @@ class UsageRead:
     `start_time`/`end_time` are **tz-aware UTC datetimes carrying local
     wall time** -- the portal stamps local midnight as 00:00 UTC (proven
     by a DST cross-check, see the pymymeter module docstring). Consumers
-    must reinterpret them as local time (in HA:
-    `dt_util.start_of_local_day(...)`), not as true instants. They are
-    never naive: HA's recorder rejects naive timestamps outright.
+    must reinterpret them as local time, not as true instants -- in HA,
+    by flooring the wall clock to the hour and attaching the local zone
+    (`statistics_import.portal_time_to_utc`), NOT with
+    `dt_util.start_of_local_day()`, which would collapse a day of hourly
+    reads into one bucket. They are never naive: HA's recorder rejects
+    naive timestamps outright.
     """
 
     start_time: datetime
