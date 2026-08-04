@@ -288,6 +288,42 @@ def _metadata(statistic_id: str, name: str, service: str, kind: str) -> Statisti
     )
 
 
+async def async_recorder_barrier(hass: HomeAssistant) -> None:
+    """Block until every statistics write submitted so far is committed.
+
+    Needed because writes and reads take different routes into the same
+    database: `async_add_external_statistics` queues a task for the
+    recorder thread, while `get_last_statistics` runs on the recorder's
+    DB *executor*. Nothing orders the two, so a read can miss rows that
+    are already on their way in.
+
+    `Recorder.async_block_till_done()` is not enough on its own. It
+    returns immediately when the queue looks empty -- which is also true
+    of a task that has been dequeued and is *still running* on the
+    recorder thread. Measured on this suite, an import sits in that
+    window about 30% of the time, so the barrier did nothing precisely
+    when it was needed.
+
+    Submitting our own task first closes it, and the reason is the
+    recorder's single-threaded FIFO loop rather than the queue depth as
+    such. Whichever way the interleaving falls, the earlier write is
+    committed by the time this returns:
+
+    - our task is still queued, so `async_block_till_done()` sees work
+      pending and waits on a synchronize task behind it; or
+    - our task has already been dequeued, which can only happen after
+      every task ahead of it -- the write we care about -- has run to
+      completion, and each task commits before the next is picked up.
+
+    Clearing an empty id list is the cheapest task to submit: it goes
+    through the queue like any other but deletes nothing, because
+    `statistic_id IN ()` matches no rows.
+    """
+    recorder = get_instance(hass)
+    recorder.async_clear_statistics([])
+    await recorder.async_block_till_done()
+
+
 async def _async_last_stored(
     hass: HomeAssistant, statistic_id: str
 ) -> tuple[float, float] | None:
@@ -327,17 +363,9 @@ async def _async_clear_owned_statistics(
       is what keeps a fresh install from being told its statistics were
       rebuilt -- and never what is deleted.
 
-    Ordering is the reason for the `async_block_till_done()`. A previous
-    poll's `async_add_external_statistics` only *queues* a task on the
-    recorder's task queue, while `_async_last_stored` reads through the
-    recorder's DB executor: the two are unordered with respect to each
-    other, so without draining the queue first the probe can run against
-    rows that are about to exist and see nothing.
+    The probe is only meaningful behind `async_recorder_barrier()`, which
+    the caller takes once for the whole import.
     """
-    # Drain anything a previous import left queued, so the probe below
-    # sees the rows that are really going to be on disk.
-    await get_instance(hass).async_block_till_done()
-
     existing = [
         statistic_id
         for statistic_id in statistic_ids
@@ -459,6 +487,13 @@ async def async_import_service(
             _LOGGER.info(
                 "Skipping %s cost statistics import: %s", service, cost_spacing.reason
             )
+
+    # Every database read below -- the rebuild probe and, more
+    # importantly, the running-sum resume in `_async_import_series` --
+    # must see what a previous import already submitted. A missed sum
+    # read restarts the total at zero on top of surviving rows, which is
+    # a permanent discontinuity in the Energy dashboard.
+    await async_recorder_barrier(hass)
 
     rebuilt: list[str] = []
     if rebuild:

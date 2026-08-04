@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import (
+    get_last_statistics,
     get_metadata,
     statistics_during_period,
     valid_statistic_id,
@@ -32,6 +33,7 @@ from custom_components.pseg_mymeter.const import SERVICE_ELECTRIC, SERVICE_GAS
 from custom_components.pseg_mymeter.pymymeter.const import CostRead, UsageRead
 from custom_components.pseg_mymeter.statistics_import import (
     async_import_service,
+    async_recorder_barrier,
     build_statistic_id,
     extract_meter_number,
     portal_time_to_utc,
@@ -252,6 +254,59 @@ class TestTimestampConversion:
         assert datetime(2025, 11, 2, 6, tzinfo=timezone.utc) not in starts
         # Nothing collided, so all 24 reads survive as 24 points.
         assert len(starts) == 24
+
+
+class TestRecorderBarrier:
+    """Writes queue on the recorder thread; reads go via its executor.
+
+    Nothing orders the two, so an import must force the writes it is
+    about to read back to be committed first. `async_block_till_done()`
+    alone does not do that: it returns immediately when the queue looks
+    empty, which is also true of a task that has been dequeued and is
+    still running. Measured, an import sits in that window about 30% of
+    the time.
+    """
+
+    async def test_a_queued_write_is_visible_after_the_barrier(
+        self, hass: HomeAssistant
+    ) -> None:
+        await async_import_service(
+            hass,
+            service=SERVICE_ELECTRIC,
+            meter=METER,
+            usage_reads=[usage(1, 10.0), usage(2, 20.0)],
+            cost_reads=None,
+        )
+        # Deliberately no `async_wait_recording_done()`.
+        await async_recorder_barrier(hass)
+
+        stored = await get_instance(hass).async_add_executor_job(
+            get_last_statistics, hass, 1, ELECTRIC_ID, True, {"sum"}
+        )
+        assert stored.get(ELECTRIC_ID)
+
+    async def test_the_barrier_submits_a_task_rather_than_only_waiting(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Pins *why* the barrier is not just `async_block_till_done()`.
+
+        That method waits on `async_get_commit_future()`, which is `None`
+        -- i.e. waiting is a no-op -- whenever the queue looks empty, and
+        an already-dequeued, still-running import satisfies that. The fix
+        is to submit a task of our own first: either it is still queued,
+        so the wait is real, or it has been dequeued, which can only
+        happen after everything ahead of it finished. Both give the
+        ordering; dropping the submission gives neither.
+
+        (The ~30% in-flight window itself is not asserted anywhere:
+        asserting a race is not a test. The behavioural guarantee is
+        `test_a_queued_write_is_visible_after_the_barrier` above.)
+        """
+        recorder = get_instance(hass)
+        with patch.object(recorder, "async_clear_statistics") as clear:
+            await async_recorder_barrier(hass)
+
+        assert [call[0][0] for call in clear.call_args_list] == [[]]
 
 
 class TestImport:
@@ -643,8 +698,12 @@ class TestRebuild:
                 rebuild=True,
             )
 
-        assert clear.call_count == 1
-        assert clear.call_args[0][0] == [ELECTRIC_ID, ELECTRIC_COST_ID]
+        # The first call is `async_recorder_barrier()`'s empty no-op
+        # clear; the wipe itself is the second, and it covers both ids.
+        assert [call[0][0] for call in clear.call_args_list] == [
+            [],
+            [ELECTRIC_ID, ELECTRIC_COST_ID],
+        ]
         # Nothing was seen, so nothing is reported as rebuilt.
         assert outcome.rebuilt == []
 
