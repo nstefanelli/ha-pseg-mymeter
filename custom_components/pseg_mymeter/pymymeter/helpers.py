@@ -140,6 +140,16 @@ def check_import_spacing(
     has a minimum gap of a few hours and would otherwise pass, dumping a
     month of CCF into single hourly buckets. Nor the maximum, which
     would reject an otherwise-hourly year over one outage.
+
+    KNOWN LIMITATION — this guard is not airtight. Any central measure
+    is defeated by a series that is *half* fine and *half* coarse: 12
+    monthly gas reads plus 24 hourly ones (the shape the day a daily
+    feed switches on) gives a median of 1 h, so the whole series is
+    admitted and the 12 monthly points each land a month of CCF in one
+    hourly bucket. Verified end to end. Not a regression — the previous
+    minimum-gap rule admitted it too — and unreachable while gas stays
+    monthly-only, but the honest fix is per-point filtering rather than
+    one verdict for the whole series.
     """
     reads = list(reads)
     if not reads:

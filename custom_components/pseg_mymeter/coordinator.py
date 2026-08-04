@@ -375,9 +375,18 @@ class PsegMyMeterCoordinator(DataUpdateCoordinator[PsegData]):
             return
 
         if self._async_reauth_in_progress():
-            # A reload while the user is typing a code must not trigger a
-            # second SMS: the new one invalidates the code in hand, which
-            # is the unwinnable loop `config_flow` is written to avoid.
+            # A second SMS invalidates the code already in the user's hand,
+            # which is the unwinnable loop `config_flow` is written to avoid.
+            #
+            # NOTE this guard does NOT cover pressing "Reload" on a failed
+            # entry, which is the most likely way to hit that loop.
+            # `ConfigEntries.async_reload()` calls `_abort_reauth_flows()`
+            # *before* unloading, so by the time we run there is no flow in
+            # progress to detect, the jar is empty (a login that raised
+            # MfaRequired stores no cookies), and we log in again — sending
+            # SMS #2 and attaching it to a flow the user no longer has open.
+            # Verified against core 2026.2.3. Fixing it needs the reload path
+            # itself to carry "a reauth was pending" across the abort.
             raise ConfigEntryAuthFailed("re-authentication is already pending")
 
         _LOGGER.info("No stored PSE&G session; logging in")
