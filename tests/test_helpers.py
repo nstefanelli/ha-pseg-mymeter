@@ -13,6 +13,7 @@ from pymymeter.helpers import (
     MAX_STATISTICS_SPACING,
     check_import_spacing,
     min_read_spacing,
+    representative_read_spacing,
 )
 
 
@@ -98,6 +99,71 @@ class TestMinReadSpacing:
         assert min_read_spacing(reads) == timedelta(days=1)
 
 
+def monthly_series_with_an_off_cycle_pair() -> list[UsageRead]:
+    """Monthly billing reads plus one same-day pair.
+
+    A meter swap, or an estimated read followed hours later by the actual
+    one, is enough to give a year of monthly reads a minimum gap of six
+    hours -- which is how a month of CCF got past a minimum-gap guard and
+    into a single hourly bucket.
+    """
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    starts = [base + timedelta(days=30 * month) for month in range(13)]
+    starts.append(starts[7] + timedelta(hours=6))
+    return usage_reads(starts)
+
+
+def hourly_series_with_one_outage() -> list[UsageRead]:
+    """An hourly year with a single multi-day meter gap in it."""
+    base = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    starts = [base + timedelta(hours=hour) for hour in range(200)]
+    starts += [starts[-1] + timedelta(days=3) + timedelta(hours=hour) for hour in range(200)]
+    return usage_reads(starts)
+
+
+class TestRepresentativeReadSpacing:
+    """The median is what the import guard measures."""
+
+    def test_daily_series(self):
+        assert representative_read_spacing(daily_series()) == timedelta(days=1)
+
+    def test_monthly_series(self):
+        assert representative_read_spacing(monthly_series()) == timedelta(days=31)
+
+    def test_one_tight_pair_does_not_move_the_median(self):
+        assert representative_read_spacing(
+            monthly_series_with_an_off_cycle_pair()
+        ) == timedelta(days=30)
+        # ...while the minimum is exactly what that pair reports.
+        assert min_read_spacing(monthly_series_with_an_off_cycle_pair()) == timedelta(
+            hours=6
+        )
+
+    def test_one_outage_does_not_move_the_median(self):
+        assert representative_read_spacing(hourly_series_with_one_outage()) == (
+            timedelta(hours=1)
+        )
+
+    def test_even_gap_count_takes_the_lower_middle_gap(self):
+        """Never invent a spacing that is nowhere in the data.
+
+        Three daily reads with one day missing have gaps of 1 and 2 days.
+        Averaging them to 36 h would refuse an ordinary daily series over
+        a single portal hole; the lower middle gap is 1 day, which is
+        what the series is.
+        """
+        base = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        starts = [base, base + timedelta(days=1), base + timedelta(days=3)]
+        assert representative_read_spacing(usage_reads(starts)) == timedelta(days=1)
+        assert check_import_spacing(usage_reads(starts)).ok is True
+
+    def test_single_read_has_no_measurable_spacing(self):
+        assert representative_read_spacing(daily_series(days=1)) is None
+
+    def test_empty(self):
+        assert representative_read_spacing([]) is None
+
+
 class TestCheckImportSpacing:
     def test_daily_series_importable(self):
         result = check_import_spacing(daily_series())
@@ -109,7 +175,40 @@ class TestCheckImportSpacing:
         result = check_import_spacing(monthly_series())
         assert result.ok is False
         assert result.min_spacing == timedelta(days=30)
+        assert result.spacing == timedelta(days=31)
         assert result.reason and "coarser" in result.reason
+
+    def test_monthly_series_with_an_off_cycle_pair_is_still_blocked(self):
+        """The bug: one tight pair used to buy a whole year a free pass.
+
+        A minimum-gap guard sees six hours here and lets thirteen monthly
+        billing reads into hourly buckets -- up to 90 CCF each, and only
+        repairable by wiping the entire statistic.
+        """
+        reads = monthly_series_with_an_off_cycle_pair()
+        assert min_read_spacing(reads) == timedelta(hours=6)
+        assert min_read_spacing(reads) < MAX_STATISTICS_SPACING
+
+        result = check_import_spacing(reads)
+        assert result.ok is False
+        assert result.spacing == timedelta(days=30)
+        assert result.reason and "coarser" in result.reason
+
+    def test_hourly_series_with_one_outage_still_imports(self):
+        """The other half: a maximum-gap guard would refuse this.
+
+        A single multi-day meter gap inside an otherwise hourly year is
+        precisely the series this integration exists to import.
+        """
+        reads = hourly_series_with_one_outage()
+        assert max(
+            later.start_time - earlier.start_time
+            for earlier, later in zip(reads, reads[1:])
+        ) > MAX_STATISTICS_SPACING
+
+        result = check_import_spacing(reads)
+        assert result.ok is True
+        assert result.spacing == timedelta(hours=1)
 
     def test_daily_passes_the_26h_margin(self):
         """24 h reads must clear the limit even with DST/read-time slop."""

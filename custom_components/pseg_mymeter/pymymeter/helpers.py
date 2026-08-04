@@ -7,6 +7,10 @@ for. Filing a month's CCF into an hourly statistics bucket would corrupt
 the Energy dashboard in a way that needs the whole statistic wiped to
 undo, so the import path must measure the spacing it actually got rather
 than trust the interval it asked for.
+
+The measurement is the **median** gap (`representative_read_spacing`).
+Neither extreme works: the minimum lets a monthly series through on one
+off-cycle pair, and the maximum rejects an hourly year over one outage.
 """
 
 from __future__ import annotations
@@ -39,6 +43,16 @@ def _start_times(reads: Iterable[Read]) -> list[datetime]:
     return sorted(starts)
 
 
+def _gaps(reads: Iterable[Read]) -> list[timedelta]:
+    """Positive gaps between consecutive reads, sorted ascending."""
+    starts = _start_times(reads)
+    return sorted(
+        later - earlier
+        for earlier, later in zip(starts, starts[1:])
+        if later > earlier
+    )
+
+
 def min_read_spacing(reads: Iterable[Read]) -> Optional[timedelta]:
     """Return the smallest gap between consecutive reads.
 
@@ -47,25 +61,56 @@ def min_read_spacing(reads: Iterable[Read]) -> Optional[timedelta]:
     with one point there is no measurable spacing, and the caller must
     decide for itself (refusing is the safe default).
 
-    The *minimum* is deliberate: it answers "is any part of this series
-    at least this fine-grained?", so a single tight pair cannot be hidden
-    by an averaging over long gaps, and a uniformly coarse series is
-    rejected on its own best case.
+    **This is not the import guard.** The minimum answers "is any part of
+    this series at least this fine-grained?", which a single off-cycle
+    pair in an otherwise monthly series answers "yes" to -- see
+    `representative_read_spacing`. It is kept because it is the honest
+    best case of a series and is worth reporting alongside the verdict.
     """
-    starts = _start_times(reads)
-    if len(starts) < 2:
+    gaps = _gaps(reads)
+    return gaps[0] if gaps else None
+
+
+def representative_read_spacing(reads: Iterable[Read]) -> Optional[timedelta]:
+    """Return the MEDIAN gap between consecutive reads.
+
+    This is what the import guard measures, and the choice of statistic
+    is the whole point:
+
+    - The **minimum** is what a monthly billing series with one off-cycle
+      pair reports -- a meter swap, or an estimated read followed hours
+      later by an actual one. That single tight pair let a year of
+      monthly CCF through the guard and into hourly buckets.
+    - The **maximum** would reject an otherwise-hourly year over a single
+      outage or meter gap, which is exactly the series the integration
+      exists to import.
+
+    The median is unmoved by a handful of outliers in either direction
+    and reports what the series actually is. Returns None when there are
+    fewer than two distinct points.
+
+    On an even number of gaps this takes the **lower** of the two middle
+    ones (`statistics.median_low`) rather than averaging them. That
+    matters on short series, which is where an average invents a spacing
+    that is in the data nowhere: three daily reads with one day missing
+    have gaps of 1 and 2 days, and averaging them to 36 h would refuse a
+    perfectly ordinary daily series over a single portal hole. A series
+    whose gaps are half fine and half coarse is not a billing series.
+    """
+    gaps = _gaps(reads)
+    if not gaps:
         return None
-    gaps = [
-        later - earlier
-        for earlier, later in zip(starts, starts[1:])
-        if later > earlier
-    ]
-    return min(gaps) if gaps else None
+    return gaps[(len(gaps) - 1) // 2]
 
 
 @dataclass(frozen=True)
 class SpacingCheck:
     """Outcome of `check_import_spacing`.
+
+    `spacing` is the median gap, which is what the verdict was reached
+    on; `min_spacing` is the series' best case, reported alongside it
+    because it is what distinguishes "monthly" from "monthly with a
+    meter swap in it" when reading a diagnostic entity.
 
     `reason` is None when `ok`, and otherwise a plain-English
     explanation suitable for surfacing on a diagnostic entity -- the
@@ -77,6 +122,7 @@ class SpacingCheck:
     ok: bool
     min_spacing: Optional[timedelta]
     reason: Optional[str] = None
+    spacing: Optional[timedelta] = None
 
 
 def check_import_spacing(
@@ -85,14 +131,22 @@ def check_import_spacing(
 ) -> SpacingCheck:
     """Decide whether a series is fine-grained enough to import.
 
-    Rejects series whose points are spaced more coarsely than
-    `max_spacing` (default 26 h), and series too short to measure.
+    Rejects series whose points are *typically* spaced more coarsely
+    than `max_spacing` (default 26 h), and series too short to measure.
+
+    The verdict is taken on the median gap, not the minimum: a monthly
+    billing series that happens to contain one off-cycle pair (a meter
+    swap, or an estimated read followed hours later by the actual one)
+    has a minimum gap of a few hours and would otherwise pass, dumping a
+    month of CCF into single hourly buckets. Nor the maximum, which
+    would reject an otherwise-hourly year over one outage.
     """
     reads = list(reads)
     if not reads:
         return SpacingCheck(ok=False, min_spacing=None, reason="no reads returned")
 
-    spacing = min_read_spacing(reads)
+    spacing = representative_read_spacing(reads)
+    smallest = min_read_spacing(reads)
     if spacing is None:
         return SpacingCheck(
             ok=False,
@@ -104,10 +158,11 @@ def check_import_spacing(
     if spacing > max_spacing:
         return SpacingCheck(
             ok=False,
-            min_spacing=spacing,
+            min_spacing=smallest,
+            spacing=spacing,
             reason=(
-                f"reads are spaced {spacing} apart, coarser than the "
+                f"reads are typically spaced {spacing} apart, coarser than the "
                 f"{max_spacing} limit (monthly billing reads, not daily data)"
             ),
         )
-    return SpacingCheck(ok=True, min_spacing=spacing)
+    return SpacingCheck(ok=True, min_spacing=smallest, spacing=spacing)

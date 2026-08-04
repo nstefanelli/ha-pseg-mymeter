@@ -661,6 +661,42 @@ class TestFailSoft:
         assert outcome.imported == 0
         assert await stored_sums(hass, f"pseg_mymeter:gas_{METER}_consumption") == []
 
+    async def test_monthly_gas_with_an_off_cycle_pair_is_still_refused(
+        self, hass: HomeAssistant
+    ) -> None:
+        """One tight pair must not buy a year of billing reads a pass.
+
+        A meter swap (or an estimated read followed hours later by the
+        actual one) gives an otherwise-monthly series a minimum gap of a
+        few hours. The guard measures the median, so the series is still
+        seen for what it is and nothing lands in an hourly bucket.
+        """
+        monthly = [
+            UsageRead(
+                start_time=portal_dt(2025, month, 1),
+                end_time=portal_dt(2025, month + 1, 1),
+                consumption=90.0,
+                unit_of_measurement="CCF",
+            )
+            for month in range(1, 8)
+        ]
+        # The estimated-then-actual pair, six hours apart.
+        monthly.append(
+            UsageRead(
+                start_time=portal_dt(2025, 4, 1, 6),
+                end_time=portal_dt(2025, 5, 1),
+                consumption=88.0,
+                unit_of_measurement="CCF",
+            )
+        )
+
+        outcome = await async_import_service(
+            hass, service=SERVICE_GAS, meter=METER, usage_reads=monthly, cost_reads=None
+        )
+        assert outcome.ok is False
+        assert "coarser" in outcome.reason
+        assert await stored_sums(hass, f"pseg_mymeter:gas_{METER}_consumption") == []
+
     async def test_daily_gas_imports_once_the_feed_appears(
         self, hass: HomeAssistant
     ) -> None:
